@@ -5,7 +5,7 @@ Complete, clean, **from-zero (`0`)** package for turning the **Sercomm S3 / Etis
 - **Argon Modern Dark UI + Sercomm S3 Control Center** (`Status → Overview`)
 - **PassWall2 + Xray Core** (with `dnsmasq-full`, `kmod-nft-tproxy`, `kmod-nft-socket`, `geoview`, `geoip`, `geosite`, 1-click **Stop/Start PassWall2 & Xray** button — **clean default config, zero personal V2Ray nodes included**)
 - **Tailscale VPN** (Remote Router UI, Subnet Router `192.168.1.0/24`, Exit Node, Remote NAS)
-- **Universal Plug-and-Play USB Storage & Samba4 NAS + MiniDLNA** (`\\192.168.1.1\USB` with **default login `user` / `user`**, supports `exFAT`, `NTFS3`, `FAT32`, `ext4`, `HFS+`, auto-mounts any drive and creates per-partition shares showing true USB GB capacity)
+- **Universal Plug-and-Play USB Storage & Samba4 NAS + MiniDLNA** (`\\192.168.1.1\USB` with **default login `user` / `user`**, supports `exFAT`, `NTFS3`, `FAT32`, `ext2/3/4`, `HFS+`, `ISO9660`, and whole-disk sticks — auto-mounts with `rw` → NTFS `force` → `ro` fallback, auto-creates unique Samba shares, cleans up unplugged drives, and shows live copyable Samba URL links right on `Status → Overview`)
 - **Plug-and-Play USB Network Adapters & Phone Tethering** (`rtl8152`, `asix`, `ax88179`, Android `RNDIS`/`NCM`, iPhone `ipheth`, `QMI`/`MBIM` auto-bound to `usbwan`)
 - **Wired AP Auto-Mode + Async Wi-Fi Repeater/Extender Scanner** (`Network → AP & Wi-Fi Extender`, scans 5 GHz / 2.4 GHz without dropping clients)
 - **Performance Tuned:** Multi-core `irqbalance`, IRQ pinning across CPU1–3, RPS packet steering, **TCP BBR**, `121 MiB` ZRAM swap, `AdBlock Fast`, `SQM CAKE QoS`, `Aria2`, `File Manager`, Web Terminal (`ttyd`), and live **CPU % / Temperature / RAM** gauge. (Flow offloading is kept disabled when PassWall2 is used to prevent MT7621 PPE conflicts.)
@@ -167,11 +167,13 @@ After it finishes:
 ## Using Key Features
 
 ### 1. USB Storage & Windows/Mac NAS (`\\192.168.1.1\USB`)
-- Plug in any **exFAT, NTFS, FAT32, ext4, or HFS+** USB drive — it auto-mounts under `/mnt/sda1`, `/mnt/sda2`, etc.
-- `\\192.168.1.1\USB` maps directly to your main USB partition (showing full USB capacity, not internal flash!), while secondary partitions appear as separate shares (`SercommEXT`, etc.).
-- **Windows:** Open **File Explorer** (not browser!) and enter `\\192.168.1.1\USB` (**backslashes**, not `//`), login **`user` / `user`**.
+- Plug in **any** USB stick or external SSD formatted as **exFAT, NTFS, FAT32, ext2/3/4, HFS+, or ISO9660** (partitioned **or** whole-disk without a partition table) — it auto-mounts under `/mnt/<dev>` with automatic fallback (`rw` → NTFS `force` for Windows Fast-Startup/dirty drives → `ro` fallback for journaled HFS+ or read-only media).
+- The main cross-platform drive automatically shares as **`\\192.168.1.1\USB`** (showing real GB/TB capacity, not internal flash!), and every extra drive/partition gets its own unique Samba share name automatically.
+- **Live Samba URL Links in UI:** Every plugged-in drive card and the **NAS & Media** card in **Status → Overview** update automatically every 5 seconds with clickable **`smb://`** links, Windows **`\\192.168.1.1\<share>`** paths, 1-click **Copy** buttons, and a **Refresh USB** button.
+- Unplugging a drive automatically unmounts stale paths and removes empty `/mnt/` folders, while preserving your custom NAS password/users (`/etc/s3_nas.conf`).
+- **Windows:** Open **File Explorer** (not browser!) and paste `\\192.168.1.1\USB` (**backslashes**, not `//`), login **`user` / `user`**.
 - **macOS / iOS / Android:** Connect to `smb://192.168.1.1/USB` (`user` / `user`), or browse files in LuCI via **System → File Manager**.
-- All OpenWrt packages live on internal NAND flash (`~10.4 MiB` free) — unplugging the USB stick never affects router operation.
+- All OpenWrt packages live on internal NAND flash (`~10.5 MiB` free) — unplugging the USB drive never affects router operation.
 
 ### 2. USB Network Adapters & Phone Tethering (`usbwan`)
 - Plug in a USB Ethernet dongle (`RTL8152`, `ASIX AX88179`) or enable USB Tethering on Android (`RNDIS`/`NCM`) or iPhone (`ipheth`) — it automatically attaches to `network.usbwan` DHCP inside the `wan` firewall zone.
