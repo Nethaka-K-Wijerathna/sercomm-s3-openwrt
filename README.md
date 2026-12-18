@@ -8,7 +8,7 @@ Complete, clean, **from-zero (`0`)** package for turning the **Sercomm S3 / Etis
 - **Universal Plug-and-Play USB Storage & Samba4 NAS + MiniDLNA** (`\\192.168.1.1\USB` with **default login `user` / `user`**, supports `exFAT`, `NTFS3`, `FAT32`, `ext4`, `HFS+`, auto-mounts any drive and creates per-partition shares showing true USB GB capacity)
 - **Plug-and-Play USB Network Adapters & Phone Tethering** (`rtl8152`, `asix`, `ax88179`, Android `RNDIS`/`NCM`, iPhone `ipheth`, `QMI`/`MBIM` auto-bound to `usbwan`)
 - **Wired AP Auto-Mode + Async Wi-Fi Repeater/Extender Scanner** (`Network → AP & Wi-Fi Extender`, scans 5 GHz / 2.4 GHz without dropping clients)
-- **Performance Tuned:** Multi-core `irqbalance`, IRQ pinning across CPU1–3, RPS packet steering, **TCP BBR**, `fw4` Hardware NAT Offloading (`flow_offloading_hw=1`), `121 MiB` ZRAM swap, `AdBlock Fast`, `SQM CAKE QoS`, `Aria2`, `File Manager`, Web Terminal (`ttyd`), and live **CPU % / Temperature / RAM** gauge.
+- **Performance Tuned:** Multi-core `irqbalance`, IRQ pinning across CPU1–3, RPS packet steering, **TCP BBR**, `121 MiB` ZRAM swap, `AdBlock Fast`, `SQM CAKE QoS`, `Aria2`, `File Manager`, Web Terminal (`ttyd`), and live **CPU % / Temperature / RAM** gauge. (Flow offloading is kept disabled when PassWall2 is used to prevent MT7621 PPE conflicts.)
 
 ---
 
@@ -180,7 +180,9 @@ After it finishes:
 - **Clean Repo Guarantee:** No personal V2Ray/VLESS/Trojan configs are included.
 - Open **Services → PassWall2**, add your node or subscription link, select it as Main Node, and start it.
 - Click **Stop PassWall2 & Xray** anytime directly on **Status → Overview** or **Status → PassWall2**.
-- *Performance note:* Direct hardware-offloaded WAN reaches ~40+ Mbps (`flow_offloading_hw=1` + `BBR` + `irqbalance`); software TLS inside Xray on the 880 MHz MIPS MT7621AT CPU (no AES-NI hardware crypto) typically tops out around ~12–20 Mbps.
+- **Stability defaults applied by the setup script:** Remote DNS over HTTPS (`DoH`: `https://1.1.1.1/dns-query,1.1.1.1`, `UseIPv4`), `tcp_proxy_way='redirect'`, `start_delay='20'`, and `fw4` flow offloading disabled (`0`) to avoid MT7621 hardware NAT conflicts and Xray `closed pipe` DNS errors.
+- *Note:* With PassWall2 `accept_icmp='0'`, `ping 1.1.1.1` may show 100% loss even when browsing works normally — test with `https://` or `nslookup`.
+- *Performance note:* Direct hardware-offloaded WAN (with PassWall2 stopped and offloading enabled) reaches ~40+ Mbps; software TLS inside Xray on the 880 MHz MIPS MT7621AT CPU (no AES-NI hardware crypto) typically tops out around ~12–20 Mbps.
 
 ### 4. Wired AP & Wireless Extender Mode
 - **Wired AP:** Plug your modem cable into the **red WAN port** — `95-s3-wan-ap` pauses repeater scans automatically.

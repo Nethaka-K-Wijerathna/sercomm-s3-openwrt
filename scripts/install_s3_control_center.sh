@@ -194,8 +194,9 @@ chmod 755 /etc/hotplug.d/net/20-s3-usbnet
 echo "[5/6] Configuring Hardware NAT Offload, BBR, IRQ Balance & Clean PassWall2..."
 uci set network.globals.packet_steering='1'
 uci commit network
-uci set firewall.@defaults[0].flow_offloading='1'
-uci set firewall.@defaults[0].flow_offloading_hw='1'
+# Disable flow offloading when running PassWall2 (MT7621 PPE conflicts with fwmark/TPROXY)
+uci set firewall.@defaults[0].flow_offloading='0'
+uci set firewall.@defaults[0].flow_offloading_hw='0'
 uci commit firewall
 /etc/init.d/firewall restart >/dev/null 2>&1 || true
 
@@ -245,7 +246,14 @@ if [ -f /etc/init.d/passwall2 ] && ! grep -q 'GOGC=' /etc/init.d/passwall2; then
 	sed -i '/APP_FILE=/a export GOGC=250\nexport GOMEMLIMIT=135MiB' /etc/init.d/passwall2
 fi
 uci set passwall2.@global[0].enabled='0' 2>/dev/null || true
-uci set passwall2.@global_forwarding[0].tcp_proxy_way='tproxy' 2>/dev/null || true
+uci set passwall2.@global[0].remote_dns_protocol='doh' 2>/dev/null || true
+uci set passwall2.@global[0].remote_dns_doh='https://1.1.1.1/dns-query,1.1.1.1' 2>/dev/null || true
+uci set passwall2.@global[0].remote_dns_detour='remote' 2>/dev/null || true
+uci set passwall2.@global[0].remote_dns_query_strategy='UseIPv4' 2>/dev/null || true
+uci set passwall2.@global[0].dns_hosts='cloudflare-dns.com 1.1.1.1
+dns.google.com 8.8.8.8' 2>/dev/null || true
+uci set passwall2.@global_delay[0].start_delay='20' 2>/dev/null || true
+uci set passwall2.@global_forwarding[0].tcp_proxy_way='redirect' 2>/dev/null || true
 uci commit passwall2 2>/dev/null || true
 
 echo "[6/6] Installing Sercomm S3 Control Center UI & Router Cutouts..."
