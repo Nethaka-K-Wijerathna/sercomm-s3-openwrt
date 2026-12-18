@@ -57,92 +57,241 @@ cat << 'EOF_USB' > /usr/sbin/s3-usb-sync
 #!/bin/sh
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 LOCK="/var/run/s3_usb_sync.lock"
+STATE_CONF="/etc/s3_nas.conf"
+SHARES_FILE="/tmp/s3_usb_shares"
+SIG_FILE="/tmp/s3_usb_shares.sig"
 mkdir -p /mnt /var/run
-rm -f /tmp/s3_blk_cache
-exec 9>"$LOCK"
-flock -w 5 9 || exit 0
 
-for dev in /dev/sd[a-z][0-9]* /dev/mmcblk[0-9]p[0-9]* /dev/nvme[0-9]n[0-9]p[0-9]*; do
-	[ -b "$dev" ] || continue
-	bname="$(basename "$dev")"
-	mp="$(awk -v d="$dev" '$1==d{print $2; exit}' /proc/mounts)"
-	if [ -z "$mp" ]; then
-		mp="/mnt/$bname"
-		mkdir -p "$mp"
-		fstype="$(block info "$dev" 2>/dev/null | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')"
-		case "$fstype" in
-			exfat|vfat|ntfs|ntfs3) mount -o rw,utf8,umask=000 "$dev" "$mp" 2>/dev/null || mount -o rw "$dev" "$mp" 2>/dev/null || true ;;
-			*) mount -o rw "$dev" "$mp" 2>/dev/null || mount "$dev" "$mp" 2>/dev/null || true ;;
-		esac
+exec 9>"$LOCK"
+flock -w 8 9 || exit 0
+
+rm -f /tmp/s3_blk_cache
+
+# 1. Load preserved NAS auth settings (default: user / password required)
+GUEST_OK="no"
+NAS_USERS=""
+if [ -r "$STATE_CONF" ]; then
+	. "$STATE_CONF" 2>/dev/null || true
+fi
+if [ -z "$NAS_USERS" ]; then
+	NAS_USERS="$(uci -q get samba4.@sambashare[0].users || echo '')"
+fi
+if [ -z "$NAS_USERS" ] && [ -r /etc/samba/smbpasswd ]; then
+	NAS_USERS="$(cut -d: -f1 /etc/samba/smbpasswd 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//')"
+fi
+[ -z "$NAS_USERS" ] && [ "$GUEST_OK" != "yes" ] && NAS_USERS="user"
+
+# 2. Cleanup stale/unplugged mounts under /mnt/*
+awk '$1 ~ /^\/dev\/(sd|mmcblk|nvme)/ && $2 ~ /^\/mnt\// {print $1"|"$2}' /proc/mounts | while IFS='|' read -r mdev mmp; do
+	if [ ! -b "$mdev" ]; then
+		umount -l "$mmp" >/dev/null 2>&1 || true
+		rmdir "$mmp" >/dev/null 2>&1 || true
 	fi
 done
+for d in /mnt/sd* /mnt/mmcblk* /mnt/nvme*; do
+	[ -d "$d" ] || continue
+	awk -v mp="$d" '$2==mp{found=1} END{exit found?0:1}' /proc/mounts && continue
+	rmdir "$d" >/dev/null 2>&1 || true
+done
 
+# 3. Helper: mount a block device regardless of filesystem (with rw -> force -> ro fallback)
+mount_any_fs() {
+	_dev="$1"
+	_mp="$2"
+	_fstype="$3"
+	mkdir -p "$_mp"
+	case "$_fstype" in
+		swap|LVM2_member|crypto_LUKS)
+			rmdir "$_mp" >/dev/null 2>&1 || true
+			return 1
+			;;
+		exfat)
+			mount -t exfat -o rw,iocharset=utf8,umask=000 "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -t exfat -o rw,umask=000 "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -t exfat -o ro,umask=000 "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			;;
+		vfat|fat|msdos)
+			mount -t vfat -o rw,utf8,umask=000 "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -t vfat -o rw,umask=000 "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -t vfat -o ro,umask=000 "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			;;
+		ntfs|ntfs3)
+			# Standard rw first, then force (handles Windows Fast-Startup / dirty flag), then ro fallback
+			mount -t ntfs3 -o rw,iocharset=utf8,umask=000 "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -t ntfs3 -o rw,force,iocharset=utf8,umask=000 "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -t ntfs3 -o ro,force,iocharset=utf8 "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -t ntfs3 -o ro "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			;;
+		hfsplus|hfs)
+			# Journaled HFS+ may refuse rw; ro fallback guarantees files stay readable
+			mount -t hfsplus -o rw "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -t hfsplus -o ro "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			;;
+		iso9660|udf)
+			mount -t "$_fstype" -o ro "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -o ro "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			;;
+		ext2|ext3|ext4|f2fs|xfs|btrfs)
+			mount -t "$_fstype" -o rw "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -t "$_fstype" -o ro "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			;;
+		"")
+			mount -o rw,iocharset=utf8,umask=000 "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -o rw,utf8,umask=000 "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -o rw "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -o ro "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			;;
+		*)
+			mount -t "$_fstype" -o rw "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -o rw "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			mount -o ro "$_dev" "$_mp" >/dev/null 2>&1 && return 0
+			;;
+	esac
+	# Clean up empty mountpoint if mounting failed
+	awk -v mp="$_mp" '$2==mp{found=1} END{exit found?0:1}' /proc/mounts || rmdir "$_mp" >/dev/null 2>&1 || true
+	return 1
+}
+
+# 4. Build candidate list: all partitions + whole-disk "superfloppy" drives (no partition table)
+cand_devs=""
+for dev in /dev/sd[a-z][0-9]* /dev/mmcblk[0-9]p[0-9]* /dev/nvme[0-9]n[0-9]p[0-9]*; do
+	[ -b "$dev" ] && cand_devs="$cand_devs $dev"
+done
+for disk in /dev/sd[a-z] /dev/mmcblk[0-9] /dev/nvme[0-9]n[0-9]; do
+	[ -b "$disk" ] || continue
+	has_part=0
+	for p in "${disk}"[0-9]* "${disk}"p[0-9]*; do
+		if [ -b "$p" ]; then has_part=1; break; fi
+	done
+	[ "$has_part" -eq 0 ] && cand_devs="$cand_devs $disk"
+done
+
+block info > /tmp/s3_blk_cache 2>/dev/null || true
+
+# 5. Auto-mount any unmounted candidate block device
+for dev in $cand_devs; do
+	[ -b "$dev" ] || continue
+	mp="$(awk -v d="$dev" '$1==d{print $2; exit}' /proc/mounts)"
+	[ -n "$mp" ] && continue
+	bname="$(basename "$dev")"
+	binfo="$(grep -F "$dev:" /tmp/s3_blk_cache 2>/dev/null | head -n1)"
+	fstype="$(echo "$binfo" | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p' | tr 'A-Z' 'a-z')"
+	case "$fstype" in swap|lvm2_member|crypto_luks) continue ;; esac
+	mount_any_fs "$dev" "/mnt/$bname" "$fstype" || true
+done
+
+# 6. Collect all currently mounted USB / external storage under /mnt/*
 usb_list=""
 primary_mp=""
-while IFS='|' read -r dev mp fstype; do
+while IFS='|' read -r dev mp fstype opts; do
 	[ -n "$mp" ] || continue
 	case "$mp" in /mnt/*) ;; *) continue ;; esac
-	binfo="$(block info "$dev" 2>/dev/null)"
-	lbl="$(echo "$binfo" | sed -n 's/.*LABEL="\([^"]*\)".*/\1/p' | tr -cd 'A-Za-z0-9_-')"
+	binfo="$(grep -F "$dev:" /tmp/s3_blk_cache 2>/dev/null | head -n1)"
+	lbl="$(echo "$binfo" | sed -n 's/.*LABEL="\([^"]*\)".*/\1/p' | tr ' ' '_' | tr -cd 'A-Za-z0-9_-')"
 	bdev="$(basename "$dev")"
-	usb_list="${usb_list}${dev}|${mp}|${fstype}|${lbl:-$bdev}
+	ro_flag="0"
+	case ",$opts," in *,ro,*) ro_flag="1" ;; esac
+	usb_list="${usb_list}${dev}|${mp}|${fstype}|${lbl:-$bdev}|${ro_flag}
 "
+	# Prefer cross-platform writable filesystem (exfat/ntfs3/vfat) as main \\IP\USB share
 	if [ -z "$primary_mp" ]; then
 		primary_mp="$mp"
-	else
-		case "$fstype" in exfat|ntfs3|ntfs|vfat) primary_mp="$mp" ;; esac
+	elif [ "$ro_flag" = "0" ]; then
+		case "$fstype" in
+			exfat|ntfs3|ntfs|vfat|fat)
+				primary_mp="$mp"
+				;;
+		esac
 	fi
 done << EOF_MNT
-$(awk '$1 ~ /^\/dev\/(sd|mmcblk|nvme)/ && $2 ~ /^\/mnt\// {print $1"|"$2"|"$3}' /proc/mounts)
+$(awk '$1 ~ /^\/dev\/(sd|mmcblk|nvme)/ && $2 ~ /^\/mnt\// {print $1"|"$2"|"$3"|"$4}' /proc/mounts)
 EOF_MNT
 
-while uci -q delete samba4.@sambashare[0]; do :; done
+# 7. Assign unique Samba share names and write /tmp/s3_usb_shares
+: > "$SHARES_FILE"
+used_names=" "
 if [ -n "$primary_mp" ]; then
-	uci add samba4 sambashare >/dev/null
-	uci set samba4.@sambashare[-1].name='USB'
-	uci set samba4.@sambashare[-1].path="$primary_mp"
-	uci set samba4.@sambashare[-1].read_only='no'
-	uci set samba4.@sambashare[-1].guest_ok='no'
-	uci set samba4.@sambashare[-1].create_mask='0666'
-	uci set samba4.@sambashare[-1].dir_mask='0777'
-	uci set samba4.@sambashare[-1].force_root='1'
-	uci set samba4.@sambashare[-1].users='user'
-	OLDIFS="$IFS"; IFS='
+	OLDIFS="$IFS"
+	IFS='
 '
+	# Pass 1: primary mount gets share name "USB"
 	for row in $usb_list; do
 		IFS="$OLDIFS"
 		[ -n "$row" ] || continue
+		dev="$(echo "$row" | cut -d'|' -f1)"
 		mp="$(echo "$row" | cut -d'|' -f2)"
+		fstype="$(echo "$row" | cut -d'|' -f3)"
 		lbl="$(echo "$row" | cut -d'|' -f4)"
+		ro_flag="$(echo "$row" | cut -d'|' -f5)"
+		[ "$mp" = "$primary_mp" ] || continue
+		printf '%s|%s|%s|%s|%s|%s\n' "$dev" "$mp" "$fstype" "$lbl" "USB" "$ro_flag" >> "$SHARES_FILE"
+		used_names="${used_names}USB "
+	done
+	# Pass 2: every additional partition/drive gets its own unique share name
+	for row in $usb_list; do
+		IFS="$OLDIFS"
+		[ -n "$row" ] || continue
+		dev="$(echo "$row" | cut -d'|' -f1)"
+		mp="$(echo "$row" | cut -d'|' -f2)"
+		fstype="$(echo "$row" | cut -d'|' -f3)"
+		lbl="$(echo "$row" | cut -d'|' -f4)"
+		ro_flag="$(echo "$row" | cut -d'|' -f5)"
 		[ "$mp" = "$primary_mp" ] && continue
-		[ -n "$lbl" ] || lbl="$(basename "$mp")"
-		[ "$lbl" = "USB" ] && lbl="USB_$(basename "$mp")"
+		sname="$lbl"
+		[ -n "$sname" ] || sname="$(basename "$mp")"
+		case "$used_names" in
+			*" $sname "*) sname="${sname}_$(basename "$mp")" ;;
+		esac
+		case "$used_names" in
+			*" $sname "*) sname="USB_$(basename "$mp")" ;;
+		esac
+		printf '%s|%s|%s|%s|%s|%s\n' "$dev" "$mp" "$fstype" "$lbl" "$sname" "$ro_flag" >> "$SHARES_FILE"
+		used_names="${used_names}${sname} "
+	done
+	IFS="$OLDIFS"
+fi
+
+# 8. Only rebuild & restart Samba4/MiniDLNA when shares or auth actually changed (or FORCE=1)
+cur_sig="$(cat "$SHARES_FILE" 2>/dev/null; echo "AUTH:${GUEST_OK}:${NAS_USERS}")"
+old_sig="$(cat "$SIG_FILE" 2>/dev/null || echo '')"
+if [ "${FORCE:-0}" != "1" ] && [ "$cur_sig" = "$old_sig" ]; then
+	exit 0
+fi
+printf '%s\n' "$cur_sig" > "$SIG_FILE"
+
+while uci -q delete samba4.@sambashare[0]; do :; done
+uci set samba4.@samba[0].enable_extra_tuning='1'
+uci set samba4.@samba[0].macos='1'
+uci set samba4.@samba[0].charset='UTF-8'
+
+if [ -s "$SHARES_FILE" ]; then
+	while IFS='|' read -r _dev mp _fs _lbl sname ro_flag; do
+		[ -n "$mp" ] || continue
+		[ -n "$sname" ] || continue
+		ro_uci="no"
+		[ "$ro_flag" = "1" ] && ro_uci="yes"
 		uci add samba4 sambashare >/dev/null
-		uci set samba4.@sambashare[-1].name="$lbl"
+		uci set samba4.@sambashare[-1].name="$sname"
 		uci set samba4.@sambashare[-1].path="$mp"
-		uci set samba4.@sambashare[-1].read_only='no'
-		uci set samba4.@sambashare[-1].guest_ok='no'
+		uci set samba4.@sambashare[-1].read_only="$ro_uci"
+		uci set samba4.@sambashare[-1].guest_ok="$GUEST_OK"
 		uci set samba4.@sambashare[-1].create_mask='0666'
 		uci set samba4.@sambashare[-1].dir_mask='0777'
 		uci set samba4.@sambashare[-1].force_root='1'
-		uci set samba4.@sambashare[-1].users='user'
-	done
-	IFS="$OLDIFS"
+		if [ "$GUEST_OK" = "no" ] && [ -n "$NAS_USERS" ]; then
+			uci set samba4.@sambashare[-1].users="$NAS_USERS"
+		fi
+	done < "$SHARES_FILE"
 fi
 uci commit samba4
 /etc/init.d/samba4 restart >/dev/null 2>&1 || true
 
+# 9. Sync MiniDLNA media_dir to watch every mounted USB directory
 while uci -q delete minidlna.@minidlna[0].media_dir; do :; done 2>/dev/null || true
-if [ -n "$primary_mp" ]; then
-	OLDIFS="$IFS"; IFS='
-'
-	for row in $usb_list; do
-		IFS="$OLDIFS"
-		[ -n "$row" ] || continue
-		mp="$(echo "$row" | cut -d'|' -f2)"
-		uci add_list minidlna.config.media_dir="$mp" 2>/dev/null || true
-	done
-	IFS="$OLDIFS"
+if [ -s "$SHARES_FILE" ]; then
+	while IFS='|' read -r _dev mp _fs _lbl _sn _ro; do
+		[ -n "$mp" ] && uci add_list minidlna.config.media_dir="$mp" 2>/dev/null || true
+	done < "$SHARES_FILE"
 else
 	uci add_list minidlna.config.media_dir="/mnt" 2>/dev/null || true
 fi
@@ -153,7 +302,22 @@ chmod 755 /usr/sbin/s3-usb-sync
 
 cat << 'EOF_BLK' > /etc/hotplug.d/block/20-s3-usb
 #!/bin/sh
-case "$ACTION" in add|remove|change) ( sleep 2; /usr/sbin/s3-usb-sync ) </dev/null >/dev/null 2>&1 & ;; esac
+case "$ACTION" in
+	add|change)
+		(
+			sleep 1
+			/usr/sbin/s3-usb-sync
+			sleep 3
+			/usr/sbin/s3-usb-sync
+		) </dev/null >/dev/null 2>&1 &
+		;;
+	remove)
+		(
+			sleep 1
+			/usr/sbin/s3-usb-sync
+		) </dev/null >/dev/null 2>&1 &
+		;;
+esac
 exit 0
 EOF_BLK
 chmod 755 /etc/hotplug.d/block/20-s3-usb
@@ -316,11 +480,17 @@ case "$1" in
 	json_add_object "delSambaUser"
 		json_add_string "username" "username"
 	json_close_object
+	json_add_object "syncUsb"
+	json_close_object
 	json_dump
 	json_cleanup
 	;;
 "call")
 	case "$2" in
+	"syncUsb")
+		FORCE=1 /usr/sbin/s3-usb-sync >/dev/null 2>&1 || true
+		printf '{"ok":1}\n'
+		;;
 	"controlPasswall")
 		read -r input
 		json_load "$input" || { printf '{"ok":0,"error":"invalid json"}\n'; exit 0; }
@@ -647,18 +817,25 @@ case "$1" in
 			printf '{"ok":0,"error":"smbpasswd failed"}\n'
 			exit 0
 		}
+		cur_users="$(cut -d: -f1 /etc/samba/smbpasswd 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//')"
 		if [ "${req_auth:-1}" = "1" ]; then
-			uci set samba4.@sambashare[0].guest_ok='no'
-			cur="$(uci -q get samba4.@sambashare[0].users || echo '')"
-			case " $cur " in
-				*" $uname "*) ;;
-				*) uci set samba4.@sambashare[0].users="${cur:+$cur }$uname" ;;
-			esac
+			gok="no"
 		else
-			uci set samba4.@sambashare[0].guest_ok='yes'
+			gok="yes"
 		fi
+		printf 'GUEST_OK="%s"\nNAS_USERS="%s"\n' "$gok" "$cur_users" > /etc/s3_nas.conf
+		idx=0
+		while uci -q get "samba4.@sambashare[$idx]" >/dev/null 2>&1; do
+			uci set "samba4.@sambashare[$idx].guest_ok=$gok"
+			if [ "$gok" = "no" ] && [ -n "$cur_users" ]; then
+				uci set "samba4.@sambashare[$idx].users=$cur_users"
+			else
+				uci -q delete "samba4.@sambashare[$idx].users" || true
+			fi
+			idx=$((idx + 1))
+		done
 		uci commit samba4
-		/etc/init.d/samba4 restart >/dev/null 2>&1 || true
+		FORCE=1 /usr/sbin/s3-usb-sync >/dev/null 2>&1 || /etc/init.d/samba4 restart >/dev/null 2>&1 || true
 		printf '{"ok":1}\n'
 		;;
 	"delSambaUser")
@@ -670,19 +847,25 @@ case "$1" in
 			exit 0
 		fi
 		smbpasswd -x "$uname" >/dev/null 2>&1 || true
-		cur="$(uci -q get samba4.@sambashare[0].users || echo '')"
-		new_users=""
-		for u in $cur; do
-			[ "$u" = "$uname" ] || new_users="${new_users:+$new_users }$u"
-		done
+		new_users="$(cut -d: -f1 /etc/samba/smbpasswd 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//')"
 		if [ -n "$new_users" ]; then
-			uci set samba4.@sambashare[0].users="$new_users"
+			gok="no"
 		else
-			uci -q delete samba4.@sambashare[0].users || true
-			uci set samba4.@sambashare[0].guest_ok='yes'
+			gok="yes"
 		fi
+		printf 'GUEST_OK="%s"\nNAS_USERS="%s"\n' "$gok" "$new_users" > /etc/s3_nas.conf
+		idx=0
+		while uci -q get "samba4.@sambashare[$idx]" >/dev/null 2>&1; do
+			uci set "samba4.@sambashare[$idx].guest_ok=$gok"
+			if [ -n "$new_users" ]; then
+				uci set "samba4.@sambashare[$idx].users=$new_users"
+			else
+				uci -q delete "samba4.@sambashare[$idx].users" || true
+			fi
+			idx=$((idx + 1))
+		done
 		uci commit samba4
-		/etc/init.d/samba4 restart >/dev/null 2>&1 || true
+		FORCE=1 /usr/sbin/s3-usb-sync >/dev/null 2>&1 || /etc/init.d/samba4 restart >/dev/null 2>&1 || true
 		printf '{"ok":1}\n'
 		;;
 	"getStatus")
@@ -699,7 +882,7 @@ case "$1" in
 		done
 		w2="0"; [ -d /sys/class/net/phy0-ap0 ] && [ "$(cat /sys/class/net/phy0-ap0/operstate 2>/dev/null)" = "up" ] && w2="1"
 		w5="0"; [ -d /sys/class/net/phy1-ap0 ] && [ "$(cat /sys/class/net/phy1-ap0/operstate 2>/dev/null)" = "up" ] && w5="1"
-		usb_up="0"; [ -b /dev/sda ] && usb_up="1"
+		usb_up="0"; for _bd in /dev/sd[a-z] /dev/mmcblk[0-9] /dev/nvme[0-9]n[0-9]; do [ -b "$_bd" ] && { usb_up="1"; break; }; done
 		json_add_int "wifi2g" "$w2"
 		json_add_int "wifi5g" "$w5"
 		json_add_int "usb" "$usb_up"
@@ -723,9 +906,35 @@ case "$1" in
 		json_add_int "travelmate_enabled" "$(uci -q get travelmate.global.trm_enabled || echo 0)"
 		json_close_object
 
+		lan_ip="$(ip -4 -o addr show dev br-lan 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+		[ -n "$lan_ip" ] || lan_ip="192.168.1.1"
+		json_add_string "lan_ip" "$lan_ip"
+		nas_gok="no"; nas_usrs=""
+		[ -r /etc/s3_nas.conf ] && . /etc/s3_nas.conf 2>/dev/null && nas_gok="${GUEST_OK:-no}" && nas_usrs="${NAS_USERS:-}"
+		[ -z "$nas_usrs" ] && [ -r /etc/samba/smbpasswd ] && nas_usrs="$(cut -d: -f1 /etc/samba/smbpasswd 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//')"
+		json_add_string "nas_guest_ok" "${nas_gok:-no}"
+		json_add_string "nas_users" "${nas_usrs:-user}"
+
+		json_add_array "samba_shares"
+		sidx=0
+		while uci -q get "samba4.@sambashare[$sidx]" >/dev/null 2>&1; do
+			sn="$(uci -q get "samba4.@sambashare[$sidx].name" || echo '')"
+			sp="$(uci -q get "samba4.@sambashare[$sidx].path" || echo '')"
+			if [ -n "$sn" ] && [ -n "$sp" ]; then
+				json_add_object ""
+				json_add_string "name" "$sn"
+				json_add_string "path" "$sp"
+				json_add_string "url" "\\\\${lan_ip}\\${sn}"
+				json_add_string "smb_url" "smb://${lan_ip}/${sn}"
+				json_close_object
+			fi
+			sidx=$((sidx + 1))
+		done
+		json_close_array
+
 		json_add_array "usb_mounts"
 		[ -f /tmp/s3_blk_cache ] || block info > /tmp/s3_blk_cache 2>/dev/null || true
-		for line in $(df -k | awk '$1 ~ /^\/dev\/(sd|mmcblk|nvme)/ {print $1"|"$2"|"$3"|"$4"|"$5"|"$6}'); do
+		for line in $(df -k | awk '$1 ~ /^\/dev\/(sd|mmcblk|nvme)/ && $6 ~ /^\/mnt\// {print $1"|"$2"|"$3"|"$4"|"$5"|"$6}'); do
 			dev="$(echo "$line" | cut -d'|' -f1)"
 			tot="$(echo "$line" | cut -d'|' -f2)"
 			usd="$(echo "$line" | cut -d'|' -f3)"
@@ -739,11 +948,30 @@ case "$1" in
 			fi
 			fstype="$(echo "$binfo" | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')"
 			label="$(echo "$binfo" | sed -n 's/.*LABEL="\([^"]*\)".*/\1/p')"
+			ro_flag="0"
+			opts="$(awk -v m="$mp" '$2==m{print $4; exit}' /proc/mounts 2>/dev/null)"
+			case ",$opts," in *,ro,*) ro_flag="1" ;; esac
+			sname=""
+			sidx=0
+			while uci -q get "samba4.@sambashare[$sidx]" >/dev/null 2>&1; do
+				sp="$(uci -q get "samba4.@sambashare[$sidx].path" || echo '')"
+				if [ "$sp" = "$mp" ]; then
+					sname="$(uci -q get "samba4.@sambashare[$sidx].name" || echo '')"
+					break
+				fi
+				sidx=$((sidx + 1))
+			done
+			[ -n "$sname" ] || sname="$(awk -F'|' -v m="$mp" '$2==m{print $5; exit}' /tmp/s3_usb_shares 2>/dev/null || echo '')"
+			[ -n "$sname" ] || sname="$(basename "$mp")"
 			json_add_object ""
 			json_add_string "device" "${dev:-unknown}"
 			json_add_string "mount" "$mp"
 			json_add_string "fstype" "${fstype:-usb}"
 			json_add_string "label" "${label:-$(basename "$mp")}"
+			json_add_int "readonly" "$ro_flag"
+			json_add_string "samba_share" "$sname"
+			json_add_string "samba_url" "\\\\${lan_ip}\\${sname}"
+			json_add_string "smb_url" "smb://${lan_ip}/${sname}"
 			json_add_int "total_kb" "${tot:-0}"
 			json_add_int "used_kb" "${usd:-0}"
 			json_add_int "avail_kb" "${avl:-0}"
@@ -868,7 +1096,6 @@ case "$1" in
 	esac
 	;;
 esac
-
 EOF_RPCD
 chmod 755 /usr/libexec/rpcd/luci.s3hub
 
@@ -963,11 +1190,47 @@ var callControlPW = rpc.declare({
 	expect: {}
 });
 
+var callSyncUsb = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'syncUsb',
+	expect: {}
+});
+
 function fmtKB(kb) {
 	var n = Number(kb) || 0;
 	if (n >= 1048576) return (n / 1048576).toFixed(2) + ' GiB';
 	if (n >= 1024) return (n / 1024).toFixed(1) + ' MiB';
 	return n + ' KiB';
+}
+
+function copyText(txt, btn) {
+	function ok() {
+		if (!btn) return;
+		var old = btn.textContent;
+		btn.textContent = 'Copied!';
+		btn.style.borderColor = 'rgba(16,185,129,0.6)';
+		btn.style.color = '#6ee7b7';
+		setTimeout(function() {
+			btn.textContent = old;
+			btn.style.borderColor = '';
+			btn.style.color = '';
+		}, 1400);
+	}
+	if (navigator.clipboard && navigator.clipboard.writeText) {
+		navigator.clipboard.writeText(txt).then(ok).catch(function() { fallback(); });
+	} else {
+		fallback();
+	}
+	function fallback() {
+		var ta = document.createElement('textarea');
+		ta.value = txt;
+		ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;';
+		document.body.appendChild(ta);
+		ta.focus();
+		ta.select();
+		try { document.execCommand('copy'); ok(); } catch (e) {}
+		document.body.removeChild(ta);
+	}
 }
 
 function mkSvg(w, h, viewBox, inner, maxW) {
@@ -998,10 +1261,9 @@ function portChip(label, info, isUsb) {
 	var up = isUsb ? !!info : !!(info && info.up);
 	var spd = isUsb ? (up ? 'IN' : 'OFF') : (up ? (info.speed >= 1000 ? '1G' : (info.speed + 'M')) : 'OFF');
 	var state = !up ? 'off' : (isUsb ? 'info' : (info.speed >= 1000 ? 'on' : 'warn'));
-	var bd = up ? (isUsb ? 'rgba(6,182,212,0.4)' : 'rgba(16,185,129,0.4)') : 'rgba(148,163,184,0.2)';
-	var bg = up ? (isUsb ? 'rgba(6,182,212,0.12)' : 'rgba(16,185,129,0.12)') : 'rgba(148,163,184,0.06)';
+	var bd = !up ? 'rgba(148,163,184,0.16)' : (state === 'info' ? 'rgba(6,182,212,0.45)' : (state === 'on' ? 'rgba(16,185,129,0.45)' : 'rgba(245,158,11,0.45)'));
 	return E('span', {
-		'style': 'display:inline-flex;align-items:center;gap:2px;padding:3px 7px;border-radius:7px;font-size:10px;font-weight:600;border:1px solid ' + bd + ';background:' + bg + ';white-space:nowrap;'
+		'style': 'display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:600;border:1px solid ' + bd + ';background:rgba(15,23,42,0.45);white-space:nowrap;'
 	}, [
 		dot(state),
 		E('span', { 'style': 'opacity:.9;' }, label),
@@ -1012,7 +1274,7 @@ function portChip(label, info, isUsb) {
 function miniBar(pct, grad) {
 	var p = Math.max(2, Math.min(100, Number(pct) || 0));
 	return E('div', {
-		'style': 'width:100%;height:5px;border-radius:999px;background:rgba(148,163,184,0.18);overflow:hidden;margin-top:9px;'
+		'style': 'width:100%;height:5px;border-radius:999px;background:rgba(148,163,184,0.18);overflow:hidden;margin-top:7px;'
 	}, E('div', {
 		'style': 'width:' + p + '%;height:100%;border-radius:999px;background:' + grad + ';'
 	}));
@@ -1025,10 +1287,29 @@ function linkPill(label, href, accent) {
 	}, label);
 }
 
+function smbChip(winUrl, smbUrl) {
+	var copyBtn = E('button', {
+		'type': 'button',
+		'class': 's3-btn s3-btn-copy',
+		'title': _('Copy Windows Samba path'),
+		'click': function(ev) { ev.preventDefault(); copyText(winUrl, copyBtn); }
+	}, _('Copy'));
+	return E('div', { 'class': 's3-smb-row' }, [
+		E('a', {
+			'href': smbUrl,
+			'title': _('Open SMB link (macOS/Linux/mobile): ') + smbUrl,
+			'class': 's3-smb-url'
+		}, winUrl),
+		copyBtn
+	]);
+}
+
 function buildHubContent(st) {
 	var ports = st.ports || {};
 	var svcs = st.services || {};
 	var usbs = st.usb_mounts || [];
+	var shares = st.samba_shares || [];
+	var lanIp = st.lan_ip || '192.168.1.1';
 	var ov = st.overlay || {};
 	var sys = st.sys || {};
 	var zram = svcs.zram || {};
@@ -1104,7 +1385,7 @@ function buildHubContent(st) {
 				'<text x="210" y="142" text-anchor="middle" fill="#94a3b8" font-size="8.4" font-family="sans-serif">OpenWrt 25.12.6 • MT7621AT</text>' +
 				'<line x1="145" y1="153" x2="275" y2="153" stroke="rgba(148,163,184,0.25)" stroke-width="1"/>' +
 				'<text x="210" y="168" text-anchor="middle" fill="#e2e8f0" font-size="8.8" font-weight="600" font-family="sans-serif">Wi-Fi: ETI1571D0 / _5G</text>' +
-				'<text x="210" y="183" text-anchor="middle" fill="#38bdf8" font-size="8.8" font-weight="700" font-family="sans-serif">LAN: 192.168.1.1</text>' +
+				'<text x="210" y="183" text-anchor="middle" fill="#38bdf8" font-size="8.8" font-weight="700" font-family="sans-serif">LAN: ' + lanIp + '</text>' +
 				(ports.usb
 					? '<rect x="162" y="263" width="19" height="40" rx="3" fill="rgba(6,182,212,0.24)" stroke="#06b6d4" stroke-width="2.5" filter="url(#ledGlow2)"/>'
 					: '<circle cx="171.5" cy="283" r="2.8" fill="#475569" opacity="0.7"/>') +
@@ -1128,7 +1409,7 @@ function buildHubContent(st) {
 
 	var panelsRow = E('div', { 'class': 's3-panels' }, [ frontCard, rearCard ]);
 
-	// Storage Row with sleek metallic USB Pen SVG
+	// Storage Row with sleek metallic USB Pen SVG + live auto-shared Samba URL links
 	var usbPenSvg =
 		'<defs><linearGradient id="usbGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0284c7"/><stop offset="100%" stop-color="#1e40af"/></linearGradient></defs>' +
 		'<rect x="8" y="2" width="12" height="8" rx="1.5" fill="#cbd5e1"/>' +
@@ -1137,28 +1418,56 @@ function buildHubContent(st) {
 		'<rect x="5" y="9" width="18" height="17" rx="3.5" fill="url(#usbGrad)" stroke="#38bdf8" stroke-width="0.8"/>' +
 		'<circle cx="14" cy="18" r="2.2" fill="#e0f2fe"/>';
 
+	var syncUsbBtn = function() {
+		var b = E('button', {
+			'type': 'button',
+			'class': 's3-btn s3-btn-accent',
+			'click': function() {
+				b.disabled = true;
+				b.textContent = _('Syncing...');
+				callSyncUsb().then(function() {
+					ui.addNotification(null, E('p', _('USB drives re-scanned and Samba shares updated.')), 'info');
+					b.disabled = false;
+					b.textContent = _('Refresh USB');
+				}).catch(function() {
+					b.disabled = false;
+					b.textContent = _('Refresh USB');
+				});
+			}
+		}, _('Refresh USB'));
+		return b;
+	};
+
 	var storageCards = [];
 	if (usbs.length === 0) {
-		storageCards.push(E('div', { 'class': 's3-card', 'style': 'flex-direction:row;align-items:center;gap:12px;' }, [
-			mkSvg(28, 28, '0 0 28 28', usbPenSvg, false),
-			E('div', {}, [
-				E('div', { 'style': 'font-weight:700;font-size:13px;' }, _('No USB Drive Mounted')),
-				E('div', { 'style': 'font-size:11.5px;opacity:.72;' }, _('Supports exFAT, NTFS, FAT32, ext4, HFS+'))
-			])
+		storageCards.push(E('div', { 'class': 's3-card', 'style': 'justify-content:center;gap:8px;' }, [
+			E('div', { 'style': 'display:flex;align-items:center;gap:10px;' }, [
+				mkSvg(28, 28, '0 0 28 28', usbPenSvg, false),
+				E('div', { 'style': 'min-width:0;' }, [
+					E('div', { 'style': 'font-weight:700;font-size:13px;' }, _('No USB Drive Mounted')),
+					E('div', { 'style': 'font-size:11px;opacity:.72;' }, _('Auto-mounts exFAT, NTFS, FAT32, ext2/3/4, HFS+, ISO9660 → \\\\') + lanIp + '\\USB')
+				])
+			]),
+			E('div', { 'style': 'display:flex;gap:6px;' }, [ syncUsbBtn() ])
 		]));
 	} else {
 		usbs.forEach(function(u) {
+			var modeTxt = u.readonly ? 'RO' : 'RW';
+			var modeState = u.readonly ? 'warn' : 'on';
+			var winUrl = u.samba_url || ('\\\\' + lanIp + '\\' + (u.samba_share || 'USB'));
+			var smbUrl = u.smb_url || ('smb://' + lanIp + '/' + (u.samba_share || 'USB'));
 			storageCards.push(E('div', { 'class': 's3-card' }, [
 				E('div', { 'class': 's3-card-hd' }, [
-					E('div', { 'style': 'display:flex;align-items:center;gap:8px;font-weight:700;font-size:13px;min-width:0;' }, [
-						mkSvg(24, 24, '0 0 28 28', usbPenSvg, false),
-						E('span', { 'style': 'overflow:hidden;text-overflow:ellipsis;' }, u.label)
+					E('div', { 'style': 'display:flex;align-items:center;gap:7px;font-weight:700;font-size:13px;min-width:0;' }, [
+						mkSvg(22, 22, '0 0 28 28', usbPenSvg, false),
+						E('span', { 'style': 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' }, u.label)
 					]),
-					pill(u.fstype.toUpperCase() + ' • ' + u.mount, 'on')
+					pill((u.fstype || 'usb').toUpperCase() + ' • ' + modeTxt, modeState)
 				]),
-				E('div', { 'style': 'font-size:11.5px;opacity:.75;margin-top:6px;' },
-					fmtKB(u.used_kb) + ' / ' + fmtKB(u.total_kb) + '  (' + fmtKB(u.avail_kb) + ' free)'),
-				miniBar(u.pct, 'linear-gradient(90deg,#06b6d4,#3b82f6)')
+				E('div', { 'style': 'font-size:11px;opacity:.75;' },
+					fmtKB(u.used_kb) + ' / ' + fmtKB(u.total_kb) + ' (' + fmtKB(u.avail_kb) + ' free) • ' + u.mount),
+				miniBar(u.pct, 'linear-gradient(90deg,#06b6d4,#3b82f6)'),
+				smbChip(winUrl, smbUrl)
 			]));
 		});
 	}
@@ -1168,7 +1477,7 @@ function buildHubContent(st) {
 			E('span', { 'style': 'font-weight:700;font-size:13px;' }, _('Internal Flash & ZRAM')),
 			pill(fmtKB(ov.avail_kb) + ' free', 'on')
 		]),
-		E('div', { 'style': 'font-size:11.5px;opacity:.75;margin-top:6px;' },
+		E('div', { 'style': 'font-size:11.5px;opacity:.75;margin-top:4px;' },
 			fmtKB(ov.used_kb) + ' / ' + fmtKB(ov.total_kb) + '  •  ZRAM: ' + fmtKB(zram.total_kb)),
 		miniBar(ov.pct, 'linear-gradient(90deg,#6366f1,#8b5cf6)')
 	]));
@@ -1204,48 +1513,60 @@ function buildHubContent(st) {
 
 	var wanText = (ports.wan && ports.wan.up)
 		? ('Wired WAN' + (up.wan_ip ? (' • ' + up.wan_ip) : ''))
-		: (up.usbwan_ip
-			? ('USB Net (' + (up.usbwan_dev || 'usb') + ') • ' + up.usbwan_ip)
-			: (up.wwan_ssid ? ('Wi-Fi Extender: ' + up.wwan_ssid) : 'No WAN • Scan Wi-Fi'));
-	var wanOk = (ports.wan && ports.wan.up) || !!up.usbwan_ip || !!up.wwan_ip;
+		: (up.wwan_ssid ? ('Extender: ' + up.wwan_ssid + (up.wwan_ip ? (' • ' + up.wwan_ip) : '')) : _('Ready for WAN or Wi-Fi Uplink'));
+	if (up.usbwan_ip) wanText += ' • USB: ' + up.usbwan_ip;
 
-	var pwOn = !!(pw2.enabled || xr.running);
-	var pwToggleBtn = E('button', {
-		'class': pwOn ? 's3-btn s3-btn-stop' : 's3-btn s3-btn-start',
-		'click': function(ev) {
-			ev.preventDefault();
-			var act = pwOn ? 'stop' : 'start';
-			callControlPW(act).then(function() {
-				ui.addNotification(null, E('p', act === 'stop' ? _('PassWall2 & Xray Core stopped.') : _('PassWall2 starting...')), 'info');
-				setTimeout(function() { window.location.reload(); }, 900);
+	var pwRunning = !!xr.running;
+	var pwBtn = E('button', {
+		'class': pwRunning ? 's3-btn s3-btn-stop' : 's3-btn s3-btn-start',
+		'click': function() {
+			pwBtn.disabled = true;
+			pwBtn.textContent = pwRunning ? _('Stopping...') : _('Starting...');
+			callControlPW(pwRunning ? 'stop' : 'start').then(function() {
+				ui.addNotification(null, E('p', pwRunning ? _('PassWall2 & Xray stopped.') : _('PassWall2 & Xray starting...')), 'info');
 			});
 		}
-	}, pwOn ? _('Stop PassWall2 & Xray') : _('Start PassWall2'));
+	}, pwRunning ? _('Stop PassWall2') : _('Start PassWall2'));
+
+	var nasAuthTxt = (st.nas_guest_ok === 'yes') ? 'Guest Open' : (st.nas_users || 'user');
+	var nasBody = [
+		E('div', { 'style': 'font-size:11px;opacity:.75;margin:3px 0 6px;' },
+			'Login: ' + nasAuthTxt + ' • DLNA :8200')
+	];
+	if (shares.length > 0) {
+		shares.forEach(function(sh) {
+			nasBody.push(smbChip(sh.url, sh.smb_url));
+		});
+	} else {
+		nasBody.push(E('div', { 'style': 'font-size:10.5px;opacity:.65;margin-bottom:6px;' },
+			_('Plug in a USB drive → auto-shared')));
+	}
 
 	var grid = E('div', { 'class': 's3-grid' }, [
 		E('div', { 'class': 's3-card' }, [
 			E('div', {}, [
 				E('div', { 'class': 's3-card-hd' }, [
-					E('strong', { 'style': 'font-size:13px;' }, _('AP & Wi-Fi Extender')),
-					pill(wanOk ? 'Online' : 'Standby', wanOk ? 'on' : 'warn')
+					E('strong', { 'style': 'font-size:12.5px;' }, _('AP & Wi-Fi')),
+					pill((ports.wan && ports.wan.up) || up.wwan_ip || up.usbwan_ip ? 'Online' : 'Standby', (ports.wan && ports.wan.up) || up.wwan_ip || up.usbwan_ip ? 'on' : 'warn')
 				]),
-				E('div', { 'style': 'font-size:11.5px;opacity:.75;margin:6px 0 12px;' }, wanText)
+				E('div', { 'style': 'font-size:11px;opacity:.75;margin:4px 0 10px;' }, wanText)
 			]),
-			E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
-				linkPill(_('Scan Wi-Fi / AP Mode'), L.url('admin/network/apmode'), true),
+			E('div', { 'style': 'display:flex;gap:5px;flex-wrap:wrap;' }, [
+				linkPill(_('Scan / AP'), L.url('admin/network/apmode'), true),
 				linkPill(_('Wireless'), L.url('admin/network/wireless'), false)
 			])
 		]),
 		E('div', { 'class': 's3-card' }, [
 			E('div', {}, [
 				E('div', { 'class': 's3-card-hd' }, [
-					E('strong', { 'style': 'font-size:13px;' }, _('PassWall2 & Xray')),
-					pill(pwOn ? (xr.running ? 'Xray Running' : 'Enabled') : 'Stopped', pwOn ? 'on' : 'off')
+					E('strong', { 'style': 'font-size:12.5px;' }, _('PassWall2')),
+					pill(pwRunning ? 'Running' : 'Stopped', pwRunning ? 'on' : 'off')
 				]),
-				E('div', { 'style': 'font-size:11.5px;opacity:.75;margin:6px 0 12px;' }, 'Node: ' + (pw2.node || 'None') + ' • Xray ' + (xr.version || '26.11.9'))
+				E('div', { 'style': 'font-size:11px;opacity:.75;margin:4px 0 10px;' },
+					'Node: ' + (pw2.node || 'None') + ' • Xray ' + (xr.version || ''))
 			]),
-			E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
-				pwToggleBtn,
+			E('div', { 'style': 'display:flex;gap:5px;flex-wrap:wrap;' }, [
+				pwBtn,
 				linkPill(_('Settings'), L.url('admin/services/passwall2'), false),
 				linkPill(_('Logs'), L.url('admin/status/passwall2'), false)
 			])
@@ -1253,25 +1574,24 @@ function buildHubContent(st) {
 		E('div', { 'class': 's3-card' }, [
 			E('div', {}, [
 				E('div', { 'class': 's3-card-hd' }, [
-					E('strong', { 'style': 'font-size:13px;' }, _('Tailscale VPN')),
+					E('strong', { 'style': 'font-size:12.5px;' }, _('Tailscale VPN')),
 					pill((ts.ip && ts.ip.indexOf('100.') === 0) ? ts.ip : 'Need Login', (ts.ip && ts.ip.indexOf('100.') === 0) ? 'on' : 'warn')
 				]),
-				E('div', { 'style': 'font-size:11.5px;opacity:.75;margin:6px 0 12px;' }, _('Remote access to Router, NAS & Home LAN'))
+				E('div', { 'style': 'font-size:11px;opacity:.75;margin:4px 0 10px;' }, _('Remote access to Router, NAS & Home LAN'))
 			]),
-			E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
+			E('div', { 'style': 'display:flex;gap:5px;flex-wrap:wrap;' }, [
 				linkPill(_('Open Tailscale'), L.url('admin/services/tailscale'), true)
 			])
 		]),
 		E('div', { 'class': 's3-card' }, [
 			E('div', {}, [
 				E('div', { 'class': 's3-card-hd' }, [
-					E('strong', { 'style': 'font-size:13px;' }, _('NAS & Media Server')),
-					pill((svcs.samba4 && svcs.minidlna) ? 'Active' : 'Check', (svcs.samba4 && svcs.minidlna) ? 'on' : 'warn')
-				]),
-				E('div', { 'style': 'font-size:11.5px;opacity:.75;margin:6px 0 12px;' }, '\\\\192.168.1.1\\USB (user) • DLNA :8200')
-			]),
-			E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
-				linkPill(_('NAS Password'), L.url('admin/services/naspassword'), true),
+					E('strong', { 'style': 'font-size:12.5px;' }, _('NAS & Media')),
+					pill(shares.length ? (shares.length + ' Share' + (shares.length > 1 ? 's' : '')) : ((svcs.samba4) ? 'Ready' : 'Check'), svcs.samba4 ? 'on' : 'warn')
+				])
+			].concat(nasBody)),
+			E('div', { 'style': 'display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;' }, [
+				linkPill(_('Password'), L.url('admin/services/naspassword'), true),
 				linkPill(_('Files'), L.url('admin/system/filemanager'), false),
 				linkPill(_('Media'), L.url('admin/services/minidlna'), false)
 			])
@@ -1279,25 +1599,25 @@ function buildHubContent(st) {
 		E('div', { 'class': 's3-card' }, [
 			E('div', {}, [
 				E('div', { 'class': 's3-card-hd' }, [
-					E('strong', { 'style': 'font-size:13px;' }, _('Network & Port Analysis')),
-					pill((svcs.open_ports || 0) + ' Listeners', 'on')
+					E('strong', { 'style': 'font-size:12.5px;' }, _('Net & Ports')),
+					pill((svcs.open_ports || 0) + ' Open', 'on')
 				]),
-				E('div', { 'style': 'font-size:11.5px;opacity:.75;margin:6px 0 12px;' }, _('Inspect every TCP/UDP port, daemon & connection'))
+				E('div', { 'style': 'font-size:11px;opacity:.75;margin:4px 0 10px;' }, _('Inspect TCP/UDP ports, daemons & connections'))
 			]),
-			E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
-				linkPill(_('Port Inspector'), L.url('admin/status/netports'), true),
+			E('div', { 'style': 'display:flex;gap:5px;flex-wrap:wrap;' }, [
+				linkPill(_('Inspector'), L.url('admin/status/netports'), true),
 				linkPill(_('Traffic'), L.url('admin/services/nlbwmon'), false)
 			])
 		]),
 		E('div', { 'class': 's3-card' }, [
 			E('div', {}, [
 				E('div', { 'class': 's3-card-hd' }, [
-					E('strong', { 'style': 'font-size:13px;' }, _('Protection & Tools')),
+					E('strong', { 'style': 'font-size:12.5px;' }, _('Tools')),
 					pill('Ready', 'on')
 				]),
-				E('div', { 'style': 'font-size:11.5px;opacity:.75;margin:6px 0 12px;' }, _('AdBlock, SQM QoS, Aria2, Web Terminal & Mounts'))
+				E('div', { 'style': 'font-size:11px;opacity:.75;margin:4px 0 10px;' }, _('AdBlock, SQM QoS, Aria2 & Terminal'))
 			]),
-			E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
+			E('div', { 'style': 'display:flex;gap:5px;flex-wrap:wrap;' }, [
 				linkPill(_('AdBlock'), L.url('admin/services/adblock-fast'), false),
 				linkPill(_('SQM'), L.url('admin/network/sqm'), false),
 				linkPill(_('Aria2'), L.url('admin/services/aria2'), false),
@@ -1321,16 +1641,20 @@ return baseclass.extend({
 			'.s3-wrap,.s3-wrap *{box-sizing:border-box;}' +
 			'.s3-wrap{width:100%;max-width:100%;overflow:hidden;display:flex;flex-direction:column;gap:12px;}' +
 			'.s3-panels{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px;width:100%;}' +
-			'.s3-storage{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:9px;width:100%;}' +
+			'.s3-storage{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:9px;width:100%;}' +
 			'.s3-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;width:100%;}' +
 			'@media(max-width:1020px){.s3-grid{grid-template-columns:repeat(3,minmax(0,1fr));}}' +
 			'@media(max-width:640px){.s3-grid{grid-template-columns:1fr;}}' +
 			'.s3-card{min-width:0;max-width:100%;overflow:hidden;border-radius:14px;border:1px solid rgba(148,163,184,0.18);background:rgba(148,163,184,0.04);padding:10px 10px;display:flex;flex-direction:column;justify-content:space-between;}' +
 			'.s3-card-hd{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px;margin-bottom:5px;}' +
-			'.s3-btn{display:inline-flex;align-items:center;justify-content:center;height:25px;padding:0 8px;border-radius:7px;font-size:10.5px;font-weight:600;line-height:1;text-decoration:none;cursor:pointer;background:rgba(148,163,184,0.12);color:inherit;border:1px solid rgba(148,163,184,0.22);box-sizing:border-box;margin:0;white-space:nowrap;}' +
+			'.s3-btn{display:inline-flex;align-items:center;justify-content:center;height:24px;padding:0 8px;border-radius:7px;font-size:10.5px;font-weight:600;line-height:1;text-decoration:none;cursor:pointer;background:rgba(148,163,184,0.12);color:inherit;border:1px solid rgba(148,163,184,0.22);box-sizing:border-box;margin:0;white-space:nowrap;}' +
 			'.s3-btn-accent{background:rgba(99,102,241,0.22);color:#a5b4fc;border-color:rgba(99,102,241,0.45);}' +
 			'.s3-btn-stop{background:rgba(239,68,68,0.16);color:#fca5a5;border-color:rgba(239,68,68,0.45);}' +
 			'.s3-btn-start{background:rgba(16,185,129,0.16);color:#6ee7b7;border-color:rgba(16,185,129,0.45);}' +
+			'.s3-btn-copy{height:20px;padding:0 6px;font-size:9.5px;border-radius:5px;}' +
+			'.s3-smb-row{display:flex;align-items:center;justify-content:space-between;gap:5px;margin-top:6px;padding:3px 6px;border-radius:7px;background:rgba(15,23,42,0.5);border:1px solid rgba(56,189,248,0.28);min-width:0;}' +
+			'.s3-smb-url{font-family:monospace;font-size:10.5px;color:#38bdf8;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}' +
+			'.s3-smb-url:hover{text-decoration:underline;}' +
 			'.s3-leds{display:flex;justify-content:center;gap:5px;flex-wrap:wrap;margin-top:8px;max-width:100%;}'
 		);
 
@@ -1348,7 +1672,6 @@ return baseclass.extend({
 		return body;
 	}
 });
-
 EOF_HUB
 
 cat << 'EOF_NP' > /www/luci-static/resources/view/status/netports.js
