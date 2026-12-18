@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # Etisalat Sercomm S3 (AC2100) — OpenWrt 25.12.6 Complete Firmware, Control Center UI & Zero-to-Pro Guide
 
 Complete, clean, **from-zero (`0`)** package for turning the **Sercomm S3 / Etisalat S3 AC2100** (`MediaTek MT7621AT`) into a high-feature OpenWrt 25.12.6 router with:
@@ -61,29 +60,56 @@ mtd10:  04f80000 00020000   "ubi"
 
 ## Live UI Screenshots
 
-### Sercomm S3 Control Center (`Status → Overview`)
-![Sercomm S3 Control Center](docs/screenshots/control-center.png)
+### Control Center UI preview
+![Sercomm S3 Control Center UI preview](docs/screenshots/dashboard-ui-preview.png)
 
-### Services Menu & Upstream Network Status
-![Services Menu and Network Status](docs/screenshots/services-network.png)
+This is a cropped UI preview; old service-status cards are omitted and Wi-Fi details are hidden.
 
-The Control Center refreshes device and USB status while LuCI is open. **Services → NAS & Media** shows USB mounts and Samba shares. MiniDLNA indexes the configured USB media directory and shares it with compatible clients.
+### PassWall2 UI
+![PassWall2 settings with the configured node name concealed](docs/screenshots/passwall2-ui.png)
+
+PassWall2/Xray was running when this screenshot was captured. The selected node name is concealed.
+
+### NAS & Media page with VLC option
+![NAS and media page with the SMB/VLC option](docs/screenshots/nas-media-vlc-ui.png)
+
+The personal volume label and LAN address are concealed in this screenshot.
+
+### USB storage shared with Windows
+![Full, uncropped Windows view of the mapped USB share](docs/screenshots/usb-share-file-explorer.png)
+
+This is the full, unmodified and uncropped File Explorer screenshot. VLC was able to open and parse a media file from the mapped share; full playback was not verified in this test.
+
+### MiniDLNA library status
+![MiniDLNA media-library status page](docs/screenshots/minidlna-library-status.png)
+
+Captured while the live media scan was running. The counts change as scanning proceeds; at capture, MiniDLNA showed audio and image files but no indexed videos.
+
+### Web Terminal
+![Web Terminal with security notice concealed](docs/screenshots/web-terminal-redacted.png)
+
+The security notice is concealed in this screenshot.
+
+### AdBlock Fast status
+![AdBlock Fast failure status with security notice concealed](docs/screenshots/adblock-status-redacted.png)
+
+This screenshot records a failure state: AdBlock Fast had failed to start at capture time. The security notice is concealed.
 
 ---
 
-## All Default Passwords & Logins
+## Login Setup & Security
 
-> Set a strong root password immediately under **System → Administration**. Do not enable Tailscale remote access while the LuCI root password is blank. Change the default Wi-Fi and NAS passwords as well.
+> Set unique, strong root, Wi-Fi, and NAS credentials before exposing the router to any untrusted network. Do not enable Tailscale remote access until LuCI authentication is secured.
 
 | Service / Stage | Address / Name | Username | Default Password / Key |
 |---|---|---|---|
 | **1. Stock Router (Before Unlock)** | `http://192.168.1.1` | `admin` | Printed on your router bottom sticker |
-| **2. Unlock Config File** | `stock-unlock/Sercomm_s3_config.cfg` | — | `E1234` (asked during stock upload) |
-| **3. Stock After Unlock (Web UI & SSH)** | `http://192.168.1.1` / `ssh SuperUser@192.168.1.1` | `admin` (Web) / `SuperUser` (SSH) | `E12345678` |
-| **4. OpenWrt LuCI Web UI** | `http://192.168.1.1` | `root` | *Blank initially* (set on first login) |
-| **5. OpenWrt SSH / Web Terminal** | `ssh root@192.168.1.1` (`:22` / `:7681`) | `root` | Same as LuCI `root` password |
-| **6. OpenWrt Wi-Fi (2.4 GHz & 5 GHz)** | `ETI1571D0` & `ETI1571D0_5G` | — | `123456789` |
-| **7. Samba4 NAS File Share** | `\\192.168.1.1\USB` (Windows) / `smb://192.168.1.1/USB` | `user` | `user` (changeable in **Services → NAS Password**) |
+| **2. Unlock Config File** | `stock-unlock/Sercomm_s3_config.cfg` | — | Follow the authorized device-specific stock unlock procedure |
+| **3. Stock After Unlock (Web UI & SSH)** | `http://192.168.1.1` / `ssh SuperUser@192.168.1.1` | Device-specific stock accounts | Use the password set on your own router; change any shared/default credentials |
+| **4. OpenWrt LuCI Web UI** | `http://192.168.1.1` | `root` | Set a unique password before network access |
+| **5. OpenWrt SSH / Web Terminal** | `ssh root@192.168.1.1` (`:22` / `:7681`) | `root` | Same as the configured LuCI root password |
+| **6. OpenWrt Wi-Fi (2.4 GHz & 5 GHz)** | Configured wireless networks | — | Use a unique private passphrase; do not publish it |
+| **7. Samba4 NAS File Share** | `\\192.168.1.1\USB` (Windows) / `smb://192.168.1.1/USB` | Configured NAS account | Set a unique password in **Services → NAS Password** |
 | **8. DLNA / VLC media** | DLNA library in a compatible TV/app, or SMB `\\192.168.1.1\USB` | DLNA client / NAS user | MiniDLNA serves indexed USB files; VLC can open the Samba path using your configured NAS credentials |
 
 ---
@@ -92,12 +118,12 @@ The Control Center refreshes device and USB status while LuCI is open. **Service
 
 | File | Size | SHA-256 | Purpose |
 |---|---|---|---|
-| [`firmware/openwrt_25_12_6_etisalat_s3_wifi_factory.img`](firmware/openwrt_25_12_6_etisalat_s3_wifi_factory.img) | 7.97 MiB | `7069a1859e8bba7bf1b0bad913dd2e547b67990deb43f7b8c747915f1fb1cf50` | **Step 4:** Clean OpenWrt 25.12.6 **Factory** image with Wi-Fi pre-enabled (`ETI1571D0` / `_5G`, key `123456789`) |
+| [`firmware/openwrt_25_12_6_etisalat_s3_wifi_factory.img`](firmware/openwrt_25_12_6_etisalat_s3_wifi_factory.img) | 7.97 MiB | `7069a1859e8bba7bf1b0bad913dd2e547b67990deb43f7b8c747915f1fb1cf50` | **Step 4:** Clean OpenWrt 25.12.6 **Factory** image with Wi-Fi pre-enabled; change its passphrase during setup |
 | [`firmware/openwrt-ramips-mt7621-etisalat_s3-squashfs-factory.img`](firmware/openwrt-ramips-mt7621-etisalat_s3-squashfs-factory.img) | 8.31 MiB | `81c0a00e3a44676bc0e932bd8d629fb23ff86749b203adc18ce07c03fdaacfc3` | Official vanilla OpenWrt factory image (Wi-Fi off by default — requires Ethernet LAN cable on first boot) |
 | [`firmware/openwrt_25_12_6_etisalat_s3_v2_sysupgrade.bin`](firmware/openwrt_25_12_6_etisalat_s3_v2_sysupgrade.bin) | 33.29 MiB | `3b307fec6f5cf198a5ef9daf67318e36291168a251cdb797381be639ee7d9ae` | **Step 5:** All-in-One **Sysupgrade** image (Argon, PassWall2 + Xray, Tailscale, Samba4, MiniDLNA, SQM, AdBlock, Aria2, FileManager, ZRAM, exFAT/NTFS3/ext4 — **zero personal V2Ray nodes**). The Step 6 installer enables MiniDLNA and removes the experimental browser player page. |
-| [`stock-unlock/Sercomm_s3_config.cfg`](stock-unlock/Sercomm_s3_config.cfg) | ~1 KB | — | Stock config unlock file (enables `SuperUser` SSH, pass `E12345678`) |
+| [`stock-unlock/Sercomm_s3_config.cfg`](stock-unlock/Sercomm_s3_config.cfg) | ~1 KB | — | Stock config unlock file (enables `SuperUser` SSH; use only with an authorized device and keep unlock credentials private) |
 | [`stock-unlock/cfgtool.py`](stock-unlock/cfgtool.py) | 3.1 KB | — | Optional unpacker/repacker to modify your own stock `.cfg` backup |
-| [`scripts/install_s3_control_center.sh`](scripts/install_s3_control_center.sh) | 74 KB | — | **Step 6:** Installs Control Center UI, CPU/Temp/RAM meter, USB auto-mount/tether hotplugs, BBR/IRQ boost & `user`/`user` NAS |
+| [`scripts/install_s3_control_center.sh`](scripts/install_s3_control_center.sh) | 74 KB | — | **Step 6:** Installs Control Center UI, CPU/Temp/RAM meter, USB auto-mount/tether hotplugs, BBR/IRQ boost, and NAS setup |
 | [`docs/Sercomm_S3_OpenWrt_Guide.pdf`](docs/Sercomm_S3_OpenWrt_Guide.pdf) | 2 pages | — | Printable quick-reference PDF manual |
 
 ---
@@ -109,7 +135,7 @@ The Control Center refreshes device and USB status while LuCI is open. **Service
 ### Step 1 — Back Up Your Stock Config & Unlock `SuperUser` SSH
 1. Connect your PC to the stock router (`http://192.168.1.1`) and log in as `admin` (password on bottom sticker).
 2. Save a backup first under **Settings → Configuration → Save to Computer**.
-3. On the same page, upload **`stock-unlock/Sercomm_s3_config.cfg`** (when prompted for the config file password, enter **`E1234`**).
+3. On the same page, upload **`stock-unlock/Sercomm_s3_config.cfg`** and follow the authorized device-specific unlock procedure. Keep all unlock credentials private.
 4. Wait ~1–2 minutes for the router to apply and reboot.
 
 ### Step 2 — (Recommended) Back Up All MTD Partitions (`mtd0`–`mtd10`)
@@ -118,7 +144,7 @@ The Control Center refreshes device and USB status while LuCI is open. **Service
    ```sh
    ssh SuperUser@192.168.1.1
    ```
-   Password: **`E12345678`**
+   Password: Use the authorized stock-device password and keep it private.
 3. Enter BusyBox shell and dump all flash partitions:
    ```sh
    sh
@@ -140,16 +166,16 @@ reboot
 ```
 
 ### Step 4 — Flash OpenWrt Factory Image
-1. After reboot, log back into `http://192.168.1.1` as **`admin`** / **`E12345678`**.
+1. After reboot, log back into `http://192.168.1.1` using the authorized stock-device account and its private password.
 2. Go to firmware upgrade and upload **`firmware/openwrt_25_12_6_etisalat_s3_wifi_factory.img`** *(rename to remove extra dots if the stock uploader complains, e.g. `s3_wifi_factory.img`)*.
 3. Wait **3–5 minutes** without powering off. OpenWrt boots into Slot 0 (`Boot Flag : Sercomm0`) and keeps your OEM firmware safe in Slot 1!
-4. Connect via Wi-Fi (`ETI1571D0` / `ETI1571D0_5G`, password **`123456789`**) or Ethernet and open `http://192.168.1.1` (user `root`, blank password).
+4. Connect using your configured Wi-Fi passphrase or Ethernet, then open `http://192.168.1.1` and set a strong root password before proceeding.
 
 ### Step 5 — Upgrade to the All-in-One OpenWrt 25.12.6 Sysupgrade
 1. In LuCI, go to **System → Backup / Flash Firmware → Flash image…**.
 2. Upload **`firmware/openwrt_25_12_6_etisalat_s3_v2_sysupgrade.bin`**.
    - Check **"Keep settings"** only if upgrading from this same series, or uncheck for a clean flash.
-3. Wait 2–3 minutes until `ETI1571D0` / `ETI1571D0_5G` comes back online.
+3. Wait 2–3 minutes until the configured Wi-Fi network becomes available.
 4. Set your root password immediately under **System → Administration**.
 
 ### Step 6 — Install Sercomm S3 Control Center, USB Auto-Plug & Speed Boost
@@ -161,11 +187,11 @@ scp -O -r scripts assets root@192.168.1.1:/tmp/
 ssh root@192.168.1.1 "S3_PRESERVE_SETTINGS=1 sh /tmp/scripts/install_s3_control_center.sh"
 ```
 
-For a clean first-time setup where the documented Wi-Fi/NAS/PassWall defaults are wanted, omit `S3_PRESERVE_SETTINGS=1`. On an already configured router, keep it to preserve the existing Wi-Fi credentials, Samba users/passwords, firewall, and PassWall2 settings.
+For a clean first-time setup, omit `S3_PRESERVE_SETTINGS=1`. On an already configured router, keep it to preserve the existing Wi-Fi credentials, Samba users/passwords, firewall, and PassWall2 settings. Set unique credentials; do not reuse or publish defaults.
 
 After it finishes:
 - Hard-refresh `http://192.168.1.1` (`Ctrl+F5`) to see the **Sercomm S3 Control Center**.
-- **USB NAS (`\\192.168.1.1\USB`)** is ready immediately with username **`user`** and password **`user`**.
+- **USB NAS (`\\192.168.1.1\USB`)** is available after you configure a unique Samba account under **Services → NAS Password**.
 
 ---
 
@@ -176,8 +202,8 @@ After it finishes:
 - The main cross-platform drive automatically shares as **`\\192.168.1.1\USB`** (showing real GB/TB capacity, not internal flash!), and every extra drive/partition gets its own unique Samba share name automatically.
 - **Live Samba URL Links in UI:** Every plugged-in drive card and the **NAS & Media** card in **Status → Overview** update automatically every 5 seconds with clickable **`smb://`** links, Windows **`\\192.168.1.1\<share>`** paths, 1-click **Copy** buttons, and a **Refresh USB** button.
 - Unplugging a drive automatically unmounts stale paths and removes empty `/mnt/` folders, while preserving your custom NAS password/users (`/etc/s3_nas.conf`).
-- **Windows:** Open **File Explorer** (not browser!) and paste `\\192.168.1.1\USB` (**backslashes**, not `//`), login **`user` / `user`**.
-- **macOS / iOS / Android:** Connect to `smb://192.168.1.1/USB` (`user` / `user`), or browse files in LuCI via **System → File Manager**.
+- **Windows:** Open **File Explorer** (not browser!) and paste `\\192.168.1.1\USB` (**backslashes**, not `//`), then authenticate with your configured Samba account.
+- **macOS / iOS / Android:** Connect to `smb://192.168.1.1/USB` using your configured Samba account, or browse files in LuCI via **System → File Manager**.
 - **DLNA library:** MiniDLNA shares the configured USB media directory with DLNA-compatible TVs and apps on the LAN. Select the router's **Sercomm S3 Media** library in the client. The web page at `http://192.168.1.1:8200/` is a server/status page, not a Netflix-style video browser or player.
 - **VLC / SMB playback:** In **Services → NAS & Media**, use **Open SMB in VLC** if your browser offers the VLC protocol handler. Otherwise open VLC → **Media → Open Network Stream** and enter `smb://192.168.1.1/USB`, then authenticate using your configured NAS username/password. Over Tailscale use the displayed Tailscale IP. Large video files play directly through SMB; the router does not transcode.
 - **Netflix-style UI limitation:** This router is a 256 MiB MIPS device. It can index and serve files, but a full web catalog/player with transcoding like Jellyfin/Plex is not a realistic fit. Use a DLNA-capable TV/app for a library-style experience, or run a media server on a more powerful computer and keep the router as USB/Samba storage.
@@ -223,7 +249,3 @@ The router boots OEM Slot 1 and automatically restores Slot 0.
 - Official OpenWrt Etisalat / Sercomm S3 support (`ramips/mt7621` — [OpenWrt Forum Thread](https://forum.openwrt.org/t/openwrt-for-sercomm-model-s3/147649))
 - Bootflag unlock community config (`Sercomm_s3_config.cfg`) & `cfgtool.py` (MIT, r3d5ky)
 - Custom Argon Control Center, live SVG LED/Port overlays, CPU/Temp/RAM meter, async Wi-Fi Extender UI, NAS Password UI, USB Storage/Net hotplugs, and performance tuning built for OpenWrt 25.12.6.
-=======
-# sercomm-s3-openwrt
-OpenWrt for the Sercomm S3 router, with a LuCI control center, PassWall2, Tailscale, USB/Samba storage, MiniDLNA, and automatic USB mounting.
->>>>>>> 358ef9c0d2ac2bcaa2cb5c7d21b9b6a9214c40df
