@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Etisalat Sercomm S3 (AC2100) — OpenWrt 25.12.6 Complete Firmware, Control Center UI & Zero-to-Pro Guide
 
 Complete, clean, **from-zero (`0`)** package for turning the **Sercomm S3 / Etisalat S3 AC2100** (`MediaTek MT7621AT`) into a high-feature OpenWrt 25.12.6 router with:
@@ -222,3 +223,7 @@ The router boots OEM Slot 1 and automatically restores Slot 0.
 - Official OpenWrt Etisalat / Sercomm S3 support (`ramips/mt7621` — [OpenWrt Forum Thread](https://forum.openwrt.org/t/openwrt-for-sercomm-model-s3/147649))
 - Bootflag unlock community config (`Sercomm_s3_config.cfg`) & `cfgtool.py` (MIT, r3d5ky)
 - Custom Argon Control Center, live SVG LED/Port overlays, CPU/Temp/RAM meter, async Wi-Fi Extender UI, NAS Password UI, USB Storage/Net hotplugs, and performance tuning built for OpenWrt 25.12.6.
+=======
+# sercomm-s3-openwrt
+OpenWrt for the Sercomm S3 router, with a LuCI control center, PassWall2, Tailscale, USB/Samba storage, MiniDLNA, and automatic USB mounting.
+>>>>>>> 358ef9c0d2ac2bcaa2cb5c7d21b9b6a9214c40df
