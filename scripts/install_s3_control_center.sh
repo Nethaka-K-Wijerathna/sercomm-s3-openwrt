@@ -1,10 +1,13 @@
 #!/bin/sh
 # Sercomm S3 AC2100 (OpenWrt 25.12.6) - Clean Setup Script
-# Installs: S3 Control Center UI, USB Auto-Mount & USB-Net Tethering, Samba4 (user/user),
-#           Multi-core IRQ/RPS/BBR/Hardware Offload Boost, Wi-Fi tuning, and Clean PassWall2.
+# Installs: S3 Control Center UI, USB Auto-Mount & USB-Net Tethering, Samba4,
+#           Multi-core IRQ/RPS/BBR tuning, Wi-Fi tuning, and clean PassWall2 defaults.
 set -e
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+PRESERVE_SETTINGS="${S3_PRESERVE_SETTINGS:-0}"
+WIFI_CONFIG_CHANGED=0
 
+if [ "$PRESERVE_SETTINGS" != "1" ]; then
 echo "[1/6] Configuring Wi-Fi (2.4G Max Range + 5G Max Speed, US regdomain)..."
 uci set wireless.radio0.country='US'
 uci set wireless.radio0.channel='1'
@@ -28,23 +31,66 @@ uci set wireless.default_radio1.encryption='psk2'
 uci set wireless.default_radio1.key='123456789'
 uci set wireless.default_radio1.wmm='1'
 uci commit wireless
+else
+	echo "[1/6] Preserving existing Wi-Fi settings..."
+fi
 /etc/init.d/usteer stop >/dev/null 2>&1 || true
 /etc/init.d/usteer disable >/dev/null 2>&1 || true
 
-echo "[2/6] Installing irqbalance, TCP BBR & Universal USB Net Drivers (when online)..."
-if apk update >/dev/null 2>&1; then
-	apk add --no-cache irqbalance kmod-tcp-bbr \
+echo "[2/6] Installing NAS/media, swap tools, performance & USB network packages..."
+if apk update; then
+	if ! apk add --no-cache irqbalance kmod-tcp-bbr samba4-server \
+		luci-app-filemanager luci-app-minidlna minidlna swap-utils \
 		kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm \
 		kmod-usb-net-qmi-wwan kmod-usb-net-cdc-mbim \
-		kmod-usb-net-rtl8152 kmod-usb-net-asix kmod-usb-net-asix-ax88179 kmod-usb-net-ipheth || true
+		kmod-usb-net-rtl8152 kmod-usb-net-asix kmod-usb-net-asix-ax88179 kmod-usb-net-ipheth \
+		kmod-fs-udf; then
+		echo "[WARN] Some optional packages could not be installed; check Internet/feed availability." >&2
+	fi
+else
+	echo "[WARN] Package index update failed; continuing with packages already installed." >&2
+fi
+
+if [ -x /etc/init.d/minidlna ]; then
+	if uci -q show minidlna.config >/dev/null 2>&1; then
+		uci -q set minidlna.config.enabled='1'
+		uci -q commit minidlna
+	fi
+	/etc/init.d/minidlna enable
+	/etc/init.d/minidlna restart
+fi
+
+if [ -x /etc/init.d/travelmate ]; then
+	/etc/init.d/travelmate stop >/dev/null 2>&1 || true
+	/etc/init.d/travelmate disable >/dev/null 2>&1 || true
+fi
+if apk info -e luci-app-travelmate >/dev/null 2>&1; then
+	if ! apk del luci-app-travelmate travelmate; then
+		echo "[WARN] Travelmate and its LuCI app could not be removed; check package dependencies." >&2
+	fi
+elif apk info -e travelmate >/dev/null 2>&1; then
+	if ! apk del travelmate; then
+		echo "[WARN] Travelmate could not be removed; check package dependencies." >&2
+	fi
+fi
+uci -q set travelmate.global.trm_enabled='0' 2>/dev/null || true
+uci -q commit travelmate 2>/dev/null || true
+if uci -q show wireless.trm_sta >/dev/null 2>&1; then
+	uci -q delete wireless.trm_sta
+	uci commit wireless
+	WIFI_CONFIG_CHANGED=1
 fi
 
 echo "[3/6] Setting default NAS user (username: user / password: user)..."
-if ! grep -q '^user:' /etc/passwd 2>/dev/null; then
-	echo 'user:x:1000:1000:NAS:/tmp:/bin/false' >> /etc/passwd
-fi
-if command -v smbpasswd >/dev/null 2>&1; then
-	printf 'user\nuser\n' | smbpasswd -a -s user >/dev/null 2>&1 || true
+if [ "$PRESERVE_SETTINGS" != "1" ]; then
+	if ! grep -q '^user:' /etc/passwd 2>/dev/null; then
+		echo 'user:x:1000:1000:NAS:/tmp:/bin/false' >> /etc/passwd
+	fi
+	if command -v smbpasswd >/dev/null 2>&1; then
+		printf 'user\nuser\n' | smbpasswd -a -s user >/dev/null 2>&1 || true
+	fi
+else
+	echo "[3/6] Preserving existing Samba users and passwords..."
 fi
 uci set samba4.@samba[0].name='SercommS3'
 uci set samba4.@samba[0].description='Sercomm S3 NAS'
@@ -53,6 +99,66 @@ uci set samba4.@samba[0].macos='1'
 uci commit samba4
 
 echo "[4/6] Writing USB Storage & USB Network Hotplug Auto-Add scripts..."
+cat << 'EOF_SWAP' > /usr/sbin/s3-usb-swap
+#!/bin/sh
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+case "$1" in
+	stop)
+		awk 'NR > 1 && ($1 ~ /^\/dev\/(sd[a-z]|mmcblk[0-9]|nvme[0-9]n[0-9])/ || $1 ~ /^\/mnt\/(sd[a-z]|mmcblk|nvme)/) { print $1 }' /proc/swaps 2>/dev/null |
+		while IFS= read -r swapdev; do
+			[ -n "$swapdev" ] || continue
+			swapoff "$swapdev" || logger -t s3-usb-swap "Could not disable $swapdev before USB removal"
+		done
+		;;
+	start)
+		[ -x /usr/sbin/swapon ] || exit 0
+		block info 2>/dev/null | while IFS= read -r line; do
+			case "$line" in
+				*'TYPE="swap"'*)
+					swapdev="${line%%:*}"
+					case "$swapdev" in /dev/sd*|/dev/mmcblk*|/dev/nvme*) ;; *) continue ;; esac
+					awk -v d="$swapdev" 'NR > 1 && $1 == d { found=1 } END { exit found ? 0 : 1 }' /proc/swaps && continue
+					swapon -p 10 "$swapdev" || logger -t s3-usb-swap "Could not enable existing USB swap partition $swapdev"
+					;;
+			esac
+		done
+
+		# Use at most one 512 MiB swapfile, and only on writable ext4 with ample free space.
+		awk 'NR > 1 && ($1 ~ /^\/dev\/(sd[a-z]|mmcblk[0-9]|nvme[0-9]n[0-9])/ || $1 ~ /^\/mnt\/(sd[a-z]|mmcblk|nvme)/) { found=1 } END { exit found ? 0 : 1 }' /proc/swaps && exit 0
+		for mp in /mnt/sd* /mnt/mmcblk* /mnt/nvme*; do
+			[ -d "$mp" ] || continue
+			fstype="$(awk -v m="$mp" '$2 == m { print $3; exit }' /proc/mounts)"
+			[ "$fstype" = "ext4" ] || continue
+			avail_kb="$(df -Pk "$mp" 2>/dev/null | awk 'END { print $4 + 0 }')"
+			[ "${avail_kb:-0}" -ge 640000 ] || continue
+			swapfile="$mp/.s3-swapfile"
+			if [ ! -e "$swapfile" ]; then
+				if ! dd if=/dev/zero of="$swapfile" bs=1M count=512 2>/dev/null; then
+					rm -f "$swapfile"
+					logger -t s3-usb-swap "Could not allocate swapfile on $mp"
+					continue
+				fi
+			elif [ "$(wc -c < "$swapfile" 2>/dev/null)" -ne 536870912 ]; then
+				logger -t s3-usb-swap "Skipping existing $swapfile because its size is not 512 MiB"
+				continue
+			fi
+			chmod 600 "$swapfile" || continue
+			if mkswap "$swapfile" >/dev/null 2>&1 && swapon -p 10 "$swapfile"; then
+				logger -t s3-usb-swap "Enabled 512 MiB USB swap on $swapfile (priority 10; ZRAM remains preferred)"
+				exit 0
+			fi
+			logger -t s3-usb-swap "This kernel/filesystem does not support a swapfile on $mp"
+		done
+		;;
+	*)
+		echo "Usage: $0 start|stop" >&2
+		exit 2
+		;;
+esac
+EOF_SWAP
+chmod 755 /usr/sbin/s3-usb-swap
+
 cat << 'EOF_USB' > /usr/sbin/s3-usb-sync
 #!/bin/sh
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
@@ -251,7 +357,7 @@ if [ -n "$primary_mp" ]; then
 	IFS="$OLDIFS"
 fi
 
-# 8. Only rebuild & restart Samba4/MiniDLNA when shares or auth actually changed (or FORCE=1)
+# 8. Only rebuild & restart Samba4 when shares or auth actually changed (or FORCE=1)
 cur_sig="$(cat "$SHARES_FILE" 2>/dev/null; echo "AUTH:${GUEST_OK}:${NAS_USERS}")"
 old_sig="$(cat "$SIG_FILE" 2>/dev/null || echo '')"
 if [ "${FORCE:-0}" != "1" ] && [ "$cur_sig" = "$old_sig" ]; then
@@ -285,18 +391,7 @@ if [ -s "$SHARES_FILE" ]; then
 fi
 uci commit samba4
 /etc/init.d/samba4 restart >/dev/null 2>&1 || true
-
-# 9. Sync MiniDLNA media_dir to watch every mounted USB directory
-while uci -q delete minidlna.@minidlna[0].media_dir; do :; done 2>/dev/null || true
-if [ -s "$SHARES_FILE" ]; then
-	while IFS='|' read -r _dev mp _fs _lbl _sn _ro; do
-		[ -n "$mp" ] && uci add_list minidlna.config.media_dir="$mp" 2>/dev/null || true
-	done < "$SHARES_FILE"
-else
-	uci add_list minidlna.config.media_dir="/mnt" 2>/dev/null || true
-fi
-uci commit minidlna
-/etc/init.d/minidlna restart >/dev/null 2>&1 || true
+/usr/sbin/s3-usb-swap start
 EOF_USB
 chmod 755 /usr/sbin/s3-usb-sync
 
@@ -313,6 +408,7 @@ case "$ACTION" in
 		;;
 	remove)
 		(
+			/usr/sbin/s3-usb-swap stop
 			sleep 1
 			/usr/sbin/s3-usb-sync
 		) </dev/null >/dev/null 2>&1 &
@@ -358,11 +454,15 @@ chmod 755 /etc/hotplug.d/net/20-s3-usbnet
 echo "[5/6] Configuring Hardware NAT Offload, BBR, IRQ Balance & Clean PassWall2..."
 uci set network.globals.packet_steering='1'
 uci commit network
-# Disable flow offloading when running PassWall2 (MT7621 PPE conflicts with fwmark/TPROXY)
-uci set firewall.@defaults[0].flow_offloading='0'
-uci set firewall.@defaults[0].flow_offloading_hw='0'
-uci commit firewall
-/etc/init.d/firewall restart >/dev/null 2>&1 || true
+if [ "$PRESERVE_SETTINGS" != "1" ]; then
+	# Disable flow offloading when running PassWall2 (MT7621 PPE conflicts with fwmark/TPROXY)
+	uci set firewall.@defaults[0].flow_offloading='0'
+	uci set firewall.@defaults[0].flow_offloading_hw='0'
+	uci commit firewall
+	/etc/init.d/firewall restart >/dev/null 2>&1 || true
+else
+	echo "[5/6] Preserving current firewall and PassWall2 settings..."
+fi
 
 uci set irqbalance.irqbalance.enabled='1'
 uci commit irqbalance
@@ -397,12 +497,16 @@ net.netfilter.nf_conntrack_tcp_timeout_established = 1800
 EOF_SYSCTL
 /etc/init.d/sysctl restart >/dev/null 2>&1 || true
 
+if [ "$PRESERVE_SETTINGS" != "1" ]; then
 cat << 'EOF_RC' > /etc/rc.local
 /usr/sbin/s3-cpu-boost >/dev/null 2>&1 &
 /usr/sbin/s3-usb-sync >/dev/null 2>&1 &
+/usr/sbin/s3-usb-swap start >/dev/null 2>&1 &
 exit 0
 EOF_RC
+fi
 
+if [ "$PRESERVE_SETTINGS" != "1" ]; then
 if [ -f /usr/lib/lua/luci/model/cbi/passwall2/client/global.lua ]; then
 	sed -i 's/\.\. s\.port \.\./.. (s.port or "") ../g' /usr/lib/lua/luci/model/cbi/passwall2/client/global.lua
 fi
@@ -419,6 +523,7 @@ dns.google.com 8.8.8.8' 2>/dev/null || true
 uci set passwall2.@global_delay[0].start_delay='20' 2>/dev/null || true
 uci set passwall2.@global_forwarding[0].tcp_proxy_way='redirect' 2>/dev/null || true
 uci commit passwall2 2>/dev/null || true
+fi
 
 echo "[6/6] Installing Sercomm S3 Control Center UI & Router Cutouts..."
 mkdir -p /www/luci-static/s3 /www/luci-static/resources/view/status/include /www/luci-static/resources/view/network /www/luci-static/resources/view/services
@@ -488,7 +593,10 @@ case "$1" in
 "call")
 	case "$2" in
 	"syncUsb")
-		FORCE=1 /usr/sbin/s3-usb-sync >/dev/null 2>&1 || true
+		if ! FORCE=1 /usr/sbin/s3-usb-sync; then
+			printf '{"ok":0,"error":"USB mount/share synchronization failed"}\n'
+			exit 0
+		fi
 		printf '{"ok":1}\n'
 		;;
 	"controlPasswall")
@@ -723,60 +831,11 @@ case "$1" in
 		json_cleanup
 		;;
 	"connectRepeater")
-		read -r input
-		json_load "$input" || { printf '{"ok":0,"error":"invalid json"}\n'; exit 0; }
-		json_get_var rdev "device"
-		json_get_var rssid "ssid"
-		json_get_var rchan "channel"
-		json_get_var renc "encryption"
-		json_get_var rkey "key"
-		if [ -z "$rdev" ] || [ -z "$rssid" ]; then
-			printf '{"ok":0,"error":"Missing radio or SSID"}\n'
-			exit 0
-		fi
-		[ -z "$renc" ] && renc="psk2"
-		uci set wireless."$rdev".country='US'
-		if [ -n "$rchan" ] && [ "$rchan" != "auto" ]; then
-			uci set wireless."$rdev".channel="$rchan"
-		else
-			uci set wireless."$rdev".channel='auto'
-		fi
-		uci set wireless."$rdev".disabled='0'
-		uci -q delete wireless.trm_sta || true
-		uci set wireless.trm_sta=wifi-iface
-		uci set wireless.trm_sta.device="$rdev"
-		uci set wireless.trm_sta.network='trm_wwan'
-		uci set wireless.trm_sta.mode='sta'
-		uci set wireless.trm_sta.ssid="$rssid"
-		uci set wireless.trm_sta.encryption="$renc"
-		[ "$renc" != "none" ] && [ -n "$rkey" ] && uci set wireless.trm_sta.key="$rkey"
-		uci set wireless.trm_sta.disabled='0'
-		uci commit wireless
-
-		while uci -q delete travelmate.@uplink[0]; do :; done
-		uci add travelmate uplink >/dev/null
-		uci set travelmate.@uplink[0].device="$rdev"
-		uci set travelmate.@uplink[0].ssid="$rssid"
-		uci set travelmate.@uplink[0].enabled='1'
-		uci set travelmate.global.trm_enabled='1'
-		uci set travelmate.global.trm_iface='trm_wwan'
-		uci commit travelmate
-
-		(
-			wifi reload >/dev/null 2>&1 || true
-			sleep 2
-			/etc/init.d/travelmate enable >/dev/null 2>&1 || true
-			/etc/init.d/travelmate restart >/dev/null 2>&1 || true
-		) </dev/null >/dev/null 2>&1 &
-		printf '{"ok":1}\n'
-		;;
+	printf '{"ok":0,"error":"Wi-Fi repeater is disabled because Travelmate was removed to free storage."}\n'
+	;;
 	"disconnectRepeater")
 		uci -q delete wireless.trm_sta || true
 		uci commit wireless
-		uci set travelmate.global.trm_enabled='0'
-		uci commit travelmate
-		/etc/init.d/travelmate stop >/dev/null 2>&1 || true
-		/etc/init.d/travelmate disable >/dev/null 2>&1 || true
 		wifi reload >/dev/null 2>&1 || true
 		printf '{"ok":1}\n'
 		;;
@@ -892,23 +951,22 @@ case "$1" in
 		usbwan_dev="$(uci -q get network.usbwan.device || echo '')"
 		usbwan_ip=""
 		[ -n "$usbwan_dev" ] && usbwan_ip="$(ip -4 -o addr show dev "$usbwan_dev" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
-		wwan_ssid="$(uci -q get wireless.trm_sta.ssid || echo '')"
-		wwan_dev="$(uci -q get wireless.trm_sta.device || echo '')"
-		wwan_if="$(uci -q get travelmate.global.trm_iface || echo 'trm_wwan')"
-		wwan_ip="$(ubus call "network.interface.$wwan_if" status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)"
 		json_add_object "uplink"
 		json_add_string "wan_ip" "${wan_ip:-}"
 		json_add_string "usbwan_dev" "${usbwan_dev:-}"
 		json_add_string "usbwan_ip" "${usbwan_ip:-}"
-		json_add_string "wwan_ssid" "${wwan_ssid:-}"
-		json_add_string "wwan_dev" "${wwan_dev:-}"
-		json_add_string "wwan_ip" "${wwan_ip:-}"
-		json_add_int "travelmate_enabled" "$(uci -q get travelmate.global.trm_enabled || echo 0)"
+		json_add_string "wwan_ssid" ""
+		json_add_string "wwan_dev" ""
+		json_add_string "wwan_ip" ""
+		json_add_int "travelmate_enabled" "0"
+		json_add_int "extender_available" "0"
 		json_close_object
 
 		lan_ip="$(ip -4 -o addr show dev br-lan 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
 		[ -n "$lan_ip" ] || lan_ip="192.168.1.1"
+		ts_ip="$(ip -4 -o addr show dev tailscale0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
 		json_add_string "lan_ip" "$lan_ip"
+		json_add_string "tailscale_ip" "${ts_ip:-}"
 		nas_gok="no"; nas_usrs=""
 		[ -r /etc/s3_nas.conf ] && . /etc/s3_nas.conf 2>/dev/null && nas_gok="${GUEST_OK:-no}" && nas_usrs="${NAS_USERS:-}"
 		[ -z "$nas_usrs" ] && [ -r /etc/samba/smbpasswd ] && nas_usrs="$(cut -d: -f1 /etc/samba/smbpasswd 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//')"
@@ -926,6 +984,10 @@ case "$1" in
 				json_add_string "path" "$sp"
 				json_add_string "url" "\\\\${lan_ip}\\${sn}"
 				json_add_string "smb_url" "smb://${lan_ip}/${sn}"
+				if [ -n "$ts_ip" ]; then
+					json_add_string "tailscale_url" "\\\\${ts_ip}\\${sn}"
+					json_add_string "tailscale_smb_url" "smb://${ts_ip}/${sn}"
+				fi
 				json_close_object
 			fi
 			sidx=$((sidx + 1))
@@ -972,6 +1034,10 @@ case "$1" in
 			json_add_string "samba_share" "$sname"
 			json_add_string "samba_url" "\\\\${lan_ip}\\${sname}"
 			json_add_string "smb_url" "smb://${lan_ip}/${sname}"
+			if [ -n "$ts_ip" ]; then
+				json_add_string "tailscale_url" "\\\\${ts_ip}\\${sname}"
+				json_add_string "tailscale_smb_url" "smb://${ts_ip}/${sname}"
+			fi
 			json_add_int "total_kb" "${tot:-0}"
 			json_add_int "used_kb" "${usd:-0}"
 			json_add_int "avail_kb" "${avl:-0}"
@@ -988,7 +1054,6 @@ case "$1" in
 		json_add_string "ip" "${ts_ip:-Not logged in}"
 		json_close_object
 		json_add_int "samba4" "$(is_running smbd)"
-		json_add_int "minidlna" "$(is_running minidlnad)"
 
 		pw2_en="$(uci -q get passwall2.@global[0].enabled || echo 0)"
 		pw2_node="$(uci -q get passwall2.@global[0].node || echo nil)"
@@ -1007,7 +1072,6 @@ case "$1" in
 		json_add_string "version" "${xray_ver:-26.11.9}"
 		json_close_object
 
-		json_add_int "travelmate" "$(uci -q get travelmate.global.trm_enabled || echo 0)"
 		json_add_int "adblock" "$(uci -q get adblock-fast.config.enabled || echo 0)"
 		json_add_int "sqm" "$(uci -q get sqm.@queue[0].enabled || echo 0)"
 		json_add_int "aria2" "$(is_running aria2c)"
@@ -1102,18 +1166,18 @@ chmod 755 /usr/libexec/rpcd/luci.s3hub
 cat << 'EOF_ACL' > /usr/share/rpcd/acl.d/luci-app-s3hub.json
 {
 	"luci-app-s3hub": {
-		"description": "Grant access to Sercomm S3 Hub, Network/Port Analysis, PassWall2 control, Wi-Fi Repeater, and NAS Password manager",
+		"description": "Sercomm S3 Hub, NAS/Media links, Network/Port Analysis, PassWall2 and NAS user management",
 		"read": {
 			"ubus": {
 				"luci.s3hub": [ "getStatus", "getPorts", "netDiag", "scanWifi", "startScan", "getScan", "getSambaUsers" ]
 			},
-			"uci": [ "passwall2", "samba4", "minidlna", "adblock-fast", "travelmate", "sqm", "wireless", "network" ]
+			"uci": [ "passwall2", "samba4", "adblock-fast", "sqm", "wireless", "network" ]
 		},
 		"write": {
 			"ubus": {
-				"luci.s3hub": [ "controlPasswall", "connectRepeater", "disconnectRepeater", "setSambaUser", "delSambaUser" ]
+				"luci.s3hub": [ "controlPasswall", "connectRepeater", "disconnectRepeater", "setSambaUser", "delSambaUser", "syncUsb" ]
 			},
-			"uci": [ "passwall2", "samba4", "travelmate", "wireless" ]
+			"uci": [ "passwall2", "samba4", "wireless" ]
 		}
 	}
 }
@@ -1145,7 +1209,7 @@ cat << 'EOF_MENU' > /usr/share/luci/menu.d/luci-app-s3hub.json
 		}
 	},
 	"admin/network/apmode": {
-		"title": "AP & Wi-Fi Extender",
+		"title": "Wired AP Mode",
 		"order": 25,
 		"action": {
 			"type": "view",
@@ -1161,6 +1225,17 @@ cat << 'EOF_MENU' > /usr/share/luci/menu.d/luci-app-s3hub.json
 		"action": {
 			"type": "view",
 			"path": "services/naspassword"
+		},
+		"depends": {
+			"acl": [ "luci-app-s3hub" ]
+		}
+	},
+	"admin/services/s3media": {
+		"title": "NAS & Media",
+		"order": 85,
+		"action": {
+			"type": "view",
+			"path": "services/s3media"
 		},
 		"depends": {
 			"acl": [ "luci-app-s3hub" ]
@@ -1531,7 +1606,7 @@ function buildHubContent(st) {
 	var nasAuthTxt = (st.nas_guest_ok === 'yes') ? 'Guest Open' : (st.nas_users || 'user');
 	var nasBody = [
 		E('div', { 'style': 'font-size:11px;opacity:.75;margin:3px 0 6px;' },
-			'Login: ' + nasAuthTxt + ' • DLNA :8200')
+			'SMB login: ' + nasAuthTxt + ' • VLC supported over SMB')
 	];
 	if (shares.length > 0) {
 		shares.forEach(function(sh) {
@@ -1592,8 +1667,8 @@ function buildHubContent(st) {
 			].concat(nasBody)),
 			E('div', { 'style': 'display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;' }, [
 				linkPill(_('Password'), L.url('admin/services/naspassword'), true),
-				linkPill(_('Files'), L.url('admin/system/filemanager'), false),
-				linkPill(_('Media'), L.url('admin/services/minidlna'), false)
+				linkPill(_('NAS & Media'), L.url('admin/services/s3media'), true),
+				linkPill(_('Files'), L.url('admin/system/filemanager'), false)
 			])
 		]),
 		E('div', { 'class': 's3-card' }, [
@@ -1712,19 +1787,16 @@ function portExplain(port, proc) {
 		'445': 'Samba4 SMB3 NAS file sharing (\\\\192.168.1.1\\USB & Tailscale)',
 		'547': 'odhcpd DHCPv6 / IPv6 router advertisement server',
 		'1070': 'PassWall2 / Xray local SOCKS5 proxy port',
-		'1900': 'MiniDLNA SSDP UPnP discovery (Smart TV / VLC auto-find)',
 		'3702': 'wsdd2 WS-Discovery (makes NAS appear in Windows 10/11 Network)',
 		'5353': 'Avahi mDNS / Bonjour discovery (macOS & iPhone)',
 		'5355': 'wsdd2 LLMNR local host name resolution',
 		'6800': 'Aria2 JSON-RPC download manager API',
 		'7681': 'ttyd Web Browser Terminal (Services -> Terminal)',
-		'8200': 'MiniDLNA HTTP media streaming & status page (:8200)',
 		'16720': 'uSteer 802.11k/v Wi-Fi roaming & band-steering daemon',
 		'41641': 'Tailscale WireGuard peer-to-peer VPN tunnel'
 	};
 	if (map[port]) return map[port];
 	if (proc && proc.indexOf('xray') !== -1) return 'Xray Core proxy / TPROXY listener';
-	if (proc && proc.indexOf('minidlna') !== -1) return 'MiniDLNA ephemeral UPnP/HTTP socket';
 	return 'Active local service socket (' + (proc || 'kernel') + ')';
 }
 
@@ -1856,6 +1928,17 @@ return view.extend({
 		var ports = st.ports || {};
 		var up = st.uplink || {};
 		var wanUp = !!(ports.wan && ports.wan.up);
+
+		if (!up.extender_available) {
+			return E('div', { 'class': 'cbi-map' }, [
+				E('h2', {}, _('Wired AP Mode')),
+				E('div', { 'class': 'cbi-map-descr' }, _('Wired access point mode remains available through the WAN port.')),
+				E('div', { 'class': 'cbi-section', 'style': 'padding:14px;border-radius:10px;' }, [
+					E('strong', {}, wanUp ? _('WAN cable connected') : _('No WAN cable detected')),
+					E('p', { 'style': 'margin:8px 0 0;' }, _('Wireless repeater scanning and connection are disabled because Travelmate was removed to free storage.'))
+				])
+			]);
+		}
 
 		var listBox = E('div', { 'style': 'margin-top:12px;' },
 			E('em', { 'style': 'opacity:0.75;' }, _('Tip: Scan 5 GHz first if your PC/phone is connected on 2.4 GHz (ETI1571D0) so your Wi-Fi stays connected while scanning.'))
@@ -2181,7 +2264,7 @@ return view.extend({
 
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, _('Samba NAS Password Manager')),
-			E('div', { 'class': 'cbi-map-descr' }, _('Create a username & password for \\\\192.168.1.1\\USB and remote Tailscale SMB access (default initial login: user / user). Note: local home DLNA (Sercomm S3 Media) has no login by DLNA standard.')),
+			E('div', { 'class': 'cbi-map-descr' }, _('Create a username and password for the USB Samba share (initial login may be user / user). VLC can play media directly from the Samba share.')),
 			E('div', { 'class': 'cbi-section', 'style': 'padding:16px;border-radius:10px;' }, [
 				E('h3', {}, _('Add or Update NAS User')),
 				E('div', { 'class': 'cbi-value' }, [
@@ -2219,48 +2302,168 @@ return view.extend({
 
 EOF_NAS
 
-cat << 'EOF_HP' > /etc/hotplug.d/iface/95-s3-wan-ap
-#!/bin/sh
-[ "$INTERFACE" = "wan" ] || exit 0
+cat << 'EOF_MEDIA' > /www/luci-static/resources/view/services/s3media.js
+'use strict';
+'require view';
+'require rpc';
+'require ui';
 
-if [ "$ACTION" = "ifup" ]; then
-	if [ "$(uci -q get travelmate.global.trm_enabled)" = "1" ] && pgrep -f travelmate-service >/dev/null 2>&1; then
-		logger -t s3-apmode "Wired WAN up ($DEVICE); pausing Travelmate background scan."
-		/etc/init.d/travelmate stop >/dev/null 2>&1 &
-	fi
-elif [ "$ACTION" = "ifdown" ]; then
-	if [ "$(uci -q get travelmate.global.trm_enabled)" = "1" ] && [ -n "$(uci -q get wireless.trm_sta.ssid)" ]; then
-		logger -t s3-apmode "Wired WAN down; resuming Travelmate Wi-Fi repeater."
-		/etc/init.d/travelmate start >/dev/null 2>&1 &
-	fi
-fi
-exit 0
+var callS3Status = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'getStatus',
+	expect: {}
+});
 
-EOF_HP
-chmod 755 /etc/hotplug.d/iface/95-s3-wan-ap
+var callSyncUsb = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'syncUsb',
+	expect: {}
+});
 
-grep -qxF '/www/luci-static/s3' /etc/sysupgrade.conf || cat << 'EOF_KEEP' >> /etc/sysupgrade.conf
-/usr/libexec/rpcd/luci.s3hub
-/usr/share/rpcd/acl.d/luci-app-s3hub.json
-/usr/share/luci/menu.d/luci-app-s3hub.json
-/www/luci-static/resources/view/status/include/05_s3_hub.js
-/www/luci-static/resources/view/status/netports.js
-/www/luci-static/resources/view/network/apmode.js
-/www/luci-static/resources/view/status/passwall.js
-/www/luci-static/resources/view/services/naspassword.js
-/www/luci-static/s3
-/etc/hotplug.d/iface/95-s3-wan-ap
-/etc/hotplug.d/block/20-s3-usb
-/etc/hotplug.d/net/20-s3-usbnet
-/usr/sbin/s3-usb-sync
-/usr/sbin/s3-cpu-boost
-/etc/sysctl.d/99-s3-boost.conf
-EOF_KEEP
+return view.extend({
+	load: function() {
+		return callS3Status();
+	},
+
+	render: function(st) {
+		if (!st || !Array.isArray(st.usb_mounts) || !Array.isArray(st.samba_shares))
+			return E('div', { 'class': 'alert-message error' }, _('Could not load NAS status from the router.'));
+
+		var mounts = st.usb_mounts || [];
+		var shares = st.samba_shares || [];
+		var tailIp = st.tailscale_ip || '';
+		var serverIp = st.lan_ip || '192.168.1.1';
+		var fileManager = E('a', {
+			'class': 'cbi-button cbi-button-action',
+			'href': L.url('admin/system/filemanager')
+		}, _('Browse files'));
+		var primaryShare = null;
+		for (var i = 0; i < shares.length; i++) {
+			if (shares[i].name === 'USB') {
+				primaryShare = shares[i];
+				break;
+			}
+		}
+		if (!primaryShare && shares.length)
+			primaryShare = shares[0];
+		var vlcLink = primaryShare && primaryShare.smb_url ? E('a', {
+			'class': 'cbi-button',
+			'href': primaryShare.smb_url,
+			'target': '_blank',
+			'rel': 'noopener'
+		}, _('Open SMB in VLC')) : null;
+		var refresh = E('button', {
+			'class': 'cbi-button',
+			'click': function() {
+				callSyncUsb().then(function(res) {
+					if (!res || !res.ok) {
+						ui.addNotification(null, E('p', (res && res.error) || _('USB share refresh failed.')), 'error');
+						return;
+					}
+					window.location.reload();
+				}).catch(function(err) {
+					ui.addNotification(null, E('p', _('USB refresh failed: ') + (err && err.message || 'RPC error')), 'error');
+				});
+			}
+		}, _('Refresh USB shares'));
+		var actionButtons = [ fileManager ];
+		if (vlcLink)
+			actionButtons.push(vlcLink);
+		actionButtons.push(refresh);
+
+		var shareRows = shares.length ? shares.map(function(share) {
+			var remotePath = tailIp ? ('\\\\' + tailIp + '\\' + share.name) : share.url;
+			var localPath = share.url || ('\\\\' + serverIp + '\\' + share.name);
+			var content = [
+				E('strong', {}, share.name),
+				E('div', { 'style': 'font:12px monospace;overflow-wrap:anywhere;margin-top:6px;' }, _('LAN: ') + localPath),
+			];
+			if (tailIp)
+				content.push(E('div', { 'style': 'font:12px monospace;overflow-wrap:anywhere;margin-top:4px;' }, _('Tailscale: ') + remotePath));
+			content.push(E('div', { 'style': 'font-size:12px;opacity:.72;margin-top:4px;' }, _('Mounted at ') + share.path));
+			return E('div', { 'class': 'cbi-section', 'style': 'padding:12px;border-radius:10px;' }, content);
+		}) : [ E('p', {}, _('No Samba shares are currently configured. Plug in a supported USB storage device, then refresh.')) ];
+
+		var driveRows = mounts.length ? mounts.map(function(drive) {
+			var path = tailIp ? ('\\\\' + tailIp + '\\' + drive.samba_share) : drive.samba_url;
+			var size = Math.round((Number(drive.total_kb) || 0) / 1048576 * 10) / 10;
+			return E('tr', { 'class': 'tr' }, [
+				E('td', { 'class': 'td' }, E('strong', {}, drive.label || drive.device)),
+				E('td', { 'class': 'td' }, drive.fstype || _('Unknown')),
+				E('td', { 'class': 'td' }, size + ' GiB'),
+				E('td', { 'class': 'td' }, Number(drive.readonly) ? _('Read only') : _('Read / write')),
+				E('td', { 'class': 'td', 'style': 'font:12px monospace;overflow-wrap:anywhere;' }, path)
+			]);
+		}) : [ E('tr', { 'class': 'tr' }, [ E('td', { 'class': 'td', 'colspan': 5 }, _('No USB storage is mounted.')) ]) ];
+
+		return E('div', { 'class': 'cbi-map' }, [
+			E('h2', {}, _('Sercomm S3 NAS & Media')),
+			E('div', { 'class': 'cbi-map-descr' }, _('Browse USB storage through Samba or stream it to DLNA-compatible players. USB volumes are auto-mounted and shared when supported.')),
+			E('div', { 'class': 'cbi-section', 'style': 'display:flex;gap:8px;flex-wrap:wrap;padding:12px;border-radius:10px;' }, actionButtons),
+			E('div', { 'class': 'cbi-section', 'style': 'padding:12px;border-radius:10px;' }, [
+				E('h3', {}, _('Mounted USB storage')),
+				E('div', { 'style': 'overflow-x:auto;' }, E('table', { 'class': 'table' }, [
+					E('tr', { 'class': 'tr table-titles' }, [
+						E('th', { 'class': 'th' }, _('Drive')),
+						E('th', { 'class': 'th' }, _('Filesystem')),
+						E('th', { 'class': 'th' }, _('Capacity')),
+						E('th', { 'class': 'th' }, _('Access')),
+						E('th', { 'class': 'th' }, _('SMB path'))
+					])
+				].concat(driveRows)))
+			]),
+			E('div', { 'class': 'cbi-section', 'style': 'padding:12px;border-radius:10px;' }, [
+				E('h3', {}, _('Samba shares')),
+				E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:8px;' }, shareRows)
+			]),
+			E('p', { 'style': 'font-size:12px;opacity:.75;' }, tailIp
+				? _('Remote SMB uses the Tailscale address shown above. Open VLC and use Media → Open Network Stream with the smb:// address if the button is not handled by your browser.')
+				: _('Tailscale is not connected. Log in to Tailscale to show remote SMB links here.')),
+			E('p', { 'style': 'font-size:12px;opacity:.75;' }, _('MiniDLNA shares indexed USB media with DLNA-compatible TVs and apps. VLC can also open the Samba share directly; the router does not transcode media.'))
+		]);
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});
+EOF_MEDIA
+
+rm -f /www/luci-static/resources/view/services/s3player.js
+sed -i '\|^/www/luci-static/resources/view/services/s3player.js$|d' /etc/sysupgrade.conf 2>/dev/null || true
+
+rm -f /etc/hotplug.d/iface/95-s3-wan-ap
+sed -i '\|^/etc/hotplug.d/iface/95-s3-wan-ap$|d' /etc/sysupgrade.conf 2>/dev/null || true
+
+for keep_path in \
+	/usr/libexec/rpcd/luci.s3hub \
+	/usr/share/rpcd/acl.d/luci-app-s3hub.json \
+	/usr/share/luci/menu.d/luci-app-s3hub.json \
+	/www/luci-static/resources/view/status/include/05_s3_hub.js \
+	/www/luci-static/resources/view/status/netports.js \
+	/www/luci-static/resources/view/network/apmode.js \
+	/www/luci-static/resources/view/status/passwall.js \
+	/www/luci-static/resources/view/services/naspassword.js \
+	/www/luci-static/resources/view/services/s3media.js \
+	/www/luci-static/s3 \
+	/etc/hotplug.d/block/20-s3-usb \
+	/etc/hotplug.d/net/20-s3-usbnet \
+	/usr/sbin/s3-usb-sync \
+	/usr/sbin/s3-usb-swap \
+	/usr/sbin/s3-cpu-boost \
+	/etc/sysctl.d/99-s3-boost.conf; do
+	grep -qxF "$keep_path" /etc/sysupgrade.conf || printf '%s\n' "$keep_path" >> /etc/sysupgrade.conf
+done
 
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/*
 /usr/sbin/s3-cpu-boost
 /usr/sbin/s3-usb-sync
+/usr/sbin/s3-usb-swap start
 /etc/init.d/rpcd restart
 /etc/init.d/uhttpd restart
-wifi reload
+if [ "$PRESERVE_SETTINGS" = "1" ] && [ "$WIFI_CONFIG_CHANGED" = "0" ]; then
+	echo "Existing Wi-Fi and proxy configuration preserved."
+else
+	wifi reload
+fi
 echo "DONE! Open http://192.168.1.1 (root / blank initially). NAS share: \\\\192.168.1.1\\USB (user / user)"

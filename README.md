@@ -5,10 +5,10 @@ Complete, clean, **from-zero (`0`)** package for turning the **Sercomm S3 / Etis
 - **Argon Modern Dark UI + Sercomm S3 Control Center** (`Status → Overview`)
 - **PassWall2 + Xray Core** (with `dnsmasq-full`, `kmod-nft-tproxy`, `kmod-nft-socket`, `geoview`, `geoip`, `geosite`, 1-click **Stop/Start PassWall2 & Xray** button — **clean default config, zero personal V2Ray nodes included**)
 - **Tailscale VPN** (Remote Router UI, Subnet Router `192.168.1.0/24`, Exit Node, Remote NAS)
-- **Universal Plug-and-Play USB Storage & Samba4 NAS + MiniDLNA** (`\\192.168.1.1\USB` with **default login `user` / `user`**, supports `exFAT`, `NTFS3`, `FAT32`, `ext2/3/4`, `HFS+`, `ISO9660`, and whole-disk sticks — auto-mounts with `rw` → NTFS `force` → `ro` fallback, auto-creates unique Samba shares, cleans up unplugged drives, and shows live copyable Samba URL links right on `Status → Overview`)
+- **USB Storage, Samba4 NAS & MiniDLNA** (`\\192.168.1.1\USB`, existing NAS credentials preserved) with a dedicated `Services → NAS & Media` page. MiniDLNA shares USB media with TVs and apps that support DLNA; VLC can also play directly from the SMB share without router-side transcoding. Supported filesystems depend on installed kernel drivers; see limitations below.
 - **Plug-and-Play USB Network Adapters & Phone Tethering** (`rtl8152`, `asix`, `ax88179`, Android `RNDIS`/`NCM`, iPhone `ipheth`, `QMI`/`MBIM` auto-bound to `usbwan`)
-- **Wired AP Auto-Mode + Async Wi-Fi Repeater/Extender Scanner** (`Network → AP & Wi-Fi Extender`, scans 5 GHz / 2.4 GHz without dropping clients)
-- **Performance Tuned:** Multi-core `irqbalance`, IRQ pinning across CPU1–3, RPS packet steering, **TCP BBR**, `121 MiB` ZRAM swap, `AdBlock Fast`, `SQM CAKE QoS`, `Aria2`, `File Manager`, Web Terminal (`ttyd`), and live **CPU % / Temperature / RAM** gauge. (Flow offloading is kept disabled when PassWall2 is used to prevent MT7621 PPE conflicts.)
+- **Wired AP Mode** and multi-core performance tuning: `irqbalance`, RPS packet steering, TCP BBR, ZRAM (if present), optional lower-priority USB swap, AdBlock Fast, SQM CAKE QoS, Aria2, File Manager, Web Terminal (`ttyd`), and live CPU/temperature/RAM gauges. Flow offloading stays disabled with PassWall2 to avoid MT7621 PPE conflicts.
+- **Travelmate is intentionally removed** by the installer to reclaim storage; wireless repeater mode is therefore disabled. CPU overclocking is not applied: the stock MT7621 kernel does not expose a safe runtime clock control, and direct PLL writes risk a router lockup.
 
 ---
 
@@ -66,11 +66,13 @@ mtd10:  04f80000 00020000   "ubi"
 ### Services Menu & Upstream Network Status
 ![Services Menu and Network Status](docs/screenshots/services-network.png)
 
+The Control Center refreshes device and USB status while LuCI is open. **Services → NAS & Media** shows USB mounts and Samba shares. MiniDLNA indexes the configured USB media directory and shares it with compatible clients.
+
 ---
 
 ## All Default Passwords & Logins
 
-> Change default passwords immediately after your first login under **System → Administration**, **Network → Wireless**, and **Services → NAS Password**.
+> Set a strong root password immediately under **System → Administration**. Do not enable Tailscale remote access while the LuCI root password is blank. Change the default Wi-Fi and NAS passwords as well.
 
 | Service / Stage | Address / Name | Username | Default Password / Key |
 |---|---|---|---|
@@ -81,7 +83,7 @@ mtd10:  04f80000 00020000   "ubi"
 | **5. OpenWrt SSH / Web Terminal** | `ssh root@192.168.1.1` (`:22` / `:7681`) | `root` | Same as LuCI `root` password |
 | **6. OpenWrt Wi-Fi (2.4 GHz & 5 GHz)** | `ETI1571D0` & `ETI1571D0_5G` | — | `123456789` |
 | **7. Samba4 NAS File Share** | `\\192.168.1.1\USB` (Windows) / `smb://192.168.1.1/USB` | `user` | `user` (changeable in **Services → NAS Password**) |
-| **8. MiniDLNA Media Server** | `Sercomm S3 Media` (`http://192.168.1.1:8200`) | None | Open on LAN/Wi-Fi (over Tailscale, use SMB `user`/`user`) |
+| **8. DLNA / VLC media** | DLNA library in a compatible TV/app, or SMB `\\192.168.1.1\USB` | DLNA client / NAS user | MiniDLNA serves indexed USB files; VLC can open the Samba path using your configured NAS credentials |
 
 ---
 
@@ -91,7 +93,7 @@ mtd10:  04f80000 00020000   "ubi"
 |---|---|---|---|
 | [`firmware/openwrt_25_12_6_etisalat_s3_wifi_factory.img`](firmware/openwrt_25_12_6_etisalat_s3_wifi_factory.img) | 7.97 MiB | `7069a1859e8bba7bf1b0bad913dd2e547b67990deb43f7b8c747915f1fb1cf50` | **Step 4:** Clean OpenWrt 25.12.6 **Factory** image with Wi-Fi pre-enabled (`ETI1571D0` / `_5G`, key `123456789`) |
 | [`firmware/openwrt-ramips-mt7621-etisalat_s3-squashfs-factory.img`](firmware/openwrt-ramips-mt7621-etisalat_s3-squashfs-factory.img) | 8.31 MiB | `81c0a00e3a44676bc0e932bd8d629fb23ff86749b203adc18ce07c03fdaacfc3` | Official vanilla OpenWrt factory image (Wi-Fi off by default — requires Ethernet LAN cable on first boot) |
-| [`firmware/openwrt_25_12_6_etisalat_s3_v2_sysupgrade.bin`](firmware/openwrt_25_12_6_etisalat_s3_v2_sysupgrade.bin) | 33.29 MiB | `3b307fec6f5cf198a5ef9daf67318e36291168a251cdb797381be639ee7d9ae` | **Step 5:** Clean All-in-One **Sysupgrade** image (Argon, PassWall2 + Xray, Tailscale, Samba4, MiniDLNA, SQM, AdBlock, Aria2, FileManager, ZRAM, exFAT/NTFS3/ext4 — **zero personal V2Ray nodes**) |
+| [`firmware/openwrt_25_12_6_etisalat_s3_v2_sysupgrade.bin`](firmware/openwrt_25_12_6_etisalat_s3_v2_sysupgrade.bin) | 33.29 MiB | `3b307fec6f5cf198a5ef9daf67318e36291168a251cdb797381be639ee7d9ae` | **Step 5:** All-in-One **Sysupgrade** image (Argon, PassWall2 + Xray, Tailscale, Samba4, MiniDLNA, SQM, AdBlock, Aria2, FileManager, ZRAM, exFAT/NTFS3/ext4 — **zero personal V2Ray nodes**). The Step 6 installer enables MiniDLNA and removes the experimental browser player page. |
 | [`stock-unlock/Sercomm_s3_config.cfg`](stock-unlock/Sercomm_s3_config.cfg) | ~1 KB | — | Stock config unlock file (enables `SuperUser` SSH, pass `E12345678`) |
 | [`stock-unlock/cfgtool.py`](stock-unlock/cfgtool.py) | 3.1 KB | — | Optional unpacker/repacker to modify your own stock `.cfg` backup |
 | [`scripts/install_s3_control_center.sh`](scripts/install_s3_control_center.sh) | 74 KB | — | **Step 6:** Installs Control Center UI, CPU/Temp/RAM meter, USB auto-mount/tether hotplugs, BBR/IRQ boost & `user`/`user` NAS |
@@ -155,8 +157,10 @@ Copy `scripts/` and `assets/` to your router and run the setup script once over 
 ```powershell
 # From PowerShell inside this repo folder:
 scp -O -r scripts assets root@192.168.1.1:/tmp/
-ssh root@192.168.1.1 "sh /tmp/scripts/install_s3_control_center.sh"
+ssh root@192.168.1.1 "S3_PRESERVE_SETTINGS=1 sh /tmp/scripts/install_s3_control_center.sh"
 ```
+
+For a clean first-time setup where the documented Wi-Fi/NAS/PassWall defaults are wanted, omit `S3_PRESERVE_SETTINGS=1`. On an already configured router, keep it to preserve the existing Wi-Fi credentials, Samba users/passwords, firewall, and PassWall2 settings.
 
 After it finishes:
 - Hard-refresh `http://192.168.1.1` (`Ctrl+F5`) to see the **Sercomm S3 Control Center**.
@@ -167,12 +171,16 @@ After it finishes:
 ## Using Key Features
 
 ### 1. USB Storage & Windows/Mac NAS (`\\192.168.1.1\USB`)
-- Plug in **any** USB stick or external SSD formatted as **exFAT, NTFS, FAT32, ext2/3/4, HFS+, or ISO9660** (partitioned **or** whole-disk without a partition table) — it auto-mounts under `/mnt/<dev>` with automatic fallback (`rw` → NTFS `force` for Windows Fast-Startup/dirty drives → `ro` fallback for journaled HFS+ or read-only media).
+- Plug in USB storage formatted as **exFAT, NTFS3, FAT/VFAT, ext2/3/4, HFS+, or ISO9660** (subject to installed kernel drivers). The installer also attempts to add UDF support when feeds are reachable. Partitioned drives and supported whole-disk filesystems are mounted under `/mnt/<dev>` with read/write attempts and safe read-only fallback where applicable. Encrypted, LVM, RAID, and unknown filesystems are not automatically unlocked or reformatted.
 - The main cross-platform drive automatically shares as **`\\192.168.1.1\USB`** (showing real GB/TB capacity, not internal flash!), and every extra drive/partition gets its own unique Samba share name automatically.
 - **Live Samba URL Links in UI:** Every plugged-in drive card and the **NAS & Media** card in **Status → Overview** update automatically every 5 seconds with clickable **`smb://`** links, Windows **`\\192.168.1.1\<share>`** paths, 1-click **Copy** buttons, and a **Refresh USB** button.
 - Unplugging a drive automatically unmounts stale paths and removes empty `/mnt/` folders, while preserving your custom NAS password/users (`/etc/s3_nas.conf`).
 - **Windows:** Open **File Explorer** (not browser!) and paste `\\192.168.1.1\USB` (**backslashes**, not `//`), login **`user` / `user`**.
 - **macOS / iOS / Android:** Connect to `smb://192.168.1.1/USB` (`user` / `user`), or browse files in LuCI via **System → File Manager**.
+- **DLNA library:** MiniDLNA shares the configured USB media directory with DLNA-compatible TVs and apps on the LAN. Select the router's **Sercomm S3 Media** library in the client. The web page at `http://192.168.1.1:8200/` is a server/status page, not a Netflix-style video browser or player.
+- **VLC / SMB playback:** In **Services → NAS & Media**, use **Open SMB in VLC** if your browser offers the VLC protocol handler. Otherwise open VLC → **Media → Open Network Stream** and enter `smb://192.168.1.1/USB`, then authenticate using your configured NAS username/password. Over Tailscale use the displayed Tailscale IP. Large video files play directly through SMB; the router does not transcode.
+- **Netflix-style UI limitation:** This router is a 256 MiB MIPS device. It can index and serve files, but a full web catalog/player with transcoding like Jellyfin/Plex is not a realistic fit. Use a DLNA-capable TV/app for a library-style experience, or run a media server on a more powerful computer and keep the router as USB/Samba storage.
+- **Optional USB swap:** ZRAM is preferred (priority 100). The installer enables an existing USB swap partition at lower priority; otherwise it creates at most one 512 MiB swapfile on writable ext4 with at least 640 MiB free, only if the kernel supports it. It does not repartition or format drives. Eject USB storage cleanly; removable swap may be in use.
 - All OpenWrt packages live on internal NAND flash (`~10.5 MiB` free) — unplugging the USB drive never affects router operation.
 
 ### 2. USB Network Adapters & Phone Tethering (`usbwan`)
@@ -186,12 +194,15 @@ After it finishes:
 - *Note:* With PassWall2 `accept_icmp='0'`, `ping 1.1.1.1` may show 100% loss even when browsing works normally — test with `https://` or `nslookup`.
 - *Performance note:* Direct hardware-offloaded WAN (with PassWall2 stopped and offloading enabled) reaches ~40+ Mbps; software TLS inside Xray on the 880 MHz MIPS MT7621AT CPU (no AES-NI hardware crypto) typically tops out around ~12–20 Mbps.
 
-### 4. Wired AP & Wireless Extender Mode
-- **Wired AP:** Plug your modem cable into the **red WAN port** — `95-s3-wan-ap` pauses repeater scans automatically.
-- **Wireless Extender:** Open **Network → AP & Wi-Fi Extender** → click **Scan 5 GHz Wi-Fi** (or `2.4 GHz`) → wait ~4s → click **Connect** and enter upstream Wi-Fi password.
+### 4. Wired AP Mode
+- Plug the modem cable into the **red WAN port** and configure the normal OpenWrt LAN/Wi-Fi settings as needed.
+- Travelmate is removed to free storage, so the wireless repeater controls are intentionally disabled by this installer. Reinstall Travelmate and restore its configuration to use that feature.
 
 ### 5. Tailscale Remote Access
-- Open **Services → Tailscale** (or run `tailscale up --advertise-routes=192.168.1.0/24` in **Services → Terminal**) and authorize in your Tailscale account to access LuCI (`http://100.x.y.z`) and NAS (`\\100.x.y.z\USB`) from anywhere.
+- Open **Services → Tailscale** (or run `tailscale up --advertise-routes=192.168.1.0/24` in **Services → Terminal**) and authorize the router. Then open LuCI at `http://100.x.y.z`, NAS at `\\100.x.y.z\USB`, or **Services → NAS & Media** for remote share links. Remote access requires a logged-in router and appropriate tailnet ACLs.
+
+### CPU Clock
+- The installer does not overclock the MT7621AT. Standard OpenWrt on this device has no supported runtime CPU-frequency control, and writing PLL registers can hang the SoC or damage stability. The Control Center reports CPU load and temperature instead.
 
 ---
 
