@@ -1,0 +1,1935 @@
+#!/bin/sh
+# Sercomm S3 AC2100 (OpenWrt 25.12.6) - Clean Setup Script
+# Installs: S3 Control Center UI, USB Auto-Mount & USB-Net Tethering, Samba4 (user/user),
+#           Multi-core IRQ/RPS/BBR/Hardware Offload Boost, Wi-Fi tuning, and Clean PassWall2.
+set -e
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+echo "[1/6] Configuring Wi-Fi (2.4G Max Range + 5G Max Speed, US regdomain)..."
+uci set wireless.radio0.country='US'
+uci set wireless.radio0.channel='1'
+uci set wireless.radio0.htmode='HT20'
+uci set wireless.radio0.txpower='22'
+uci set wireless.radio0.legacy_rates='1'
+uci set wireless.radio0.disabled='0'
+uci set wireless.default_radio0.ssid='ETI1571D0'
+uci set wireless.default_radio0.encryption='psk2'
+uci set wireless.default_radio0.key='123456789'
+uci set wireless.default_radio0.disassoc_low_ack='0'
+
+uci set wireless.radio1.country='US'
+uci set wireless.radio1.channel='36'
+uci set wireless.radio1.htmode='VHT80'
+uci set wireless.radio1.txpower='23'
+uci set wireless.radio1.short_gi='1'
+uci set wireless.radio1.disabled='0'
+uci set wireless.default_radio1.ssid='ETI1571D0_5G'
+uci set wireless.default_radio1.encryption='psk2'
+uci set wireless.default_radio1.key='123456789'
+uci set wireless.default_radio1.wmm='1'
+uci commit wireless
+/etc/init.d/usteer stop >/dev/null 2>&1 || true
+/etc/init.d/usteer disable >/dev/null 2>&1 || true
+
+echo "[2/6] Installing irqbalance, TCP BBR & Universal USB Net Drivers (when online)..."
+if apk update >/dev/null 2>&1; then
+	apk add --no-cache irqbalance kmod-tcp-bbr \
+		kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm \
+		kmod-usb-net-qmi-wwan kmod-usb-net-cdc-mbim \
+		kmod-usb-net-rtl8152 kmod-usb-net-asix kmod-usb-net-asix-ax88179 kmod-usb-net-ipheth || true
+fi
+
+echo "[3/6] Setting default NAS user (username: user / password: user)..."
+if ! grep -q '^user:' /etc/passwd 2>/dev/null; then
+	echo 'user:x:1000:1000:NAS:/tmp:/bin/false' >> /etc/passwd
+fi
+if command -v smbpasswd >/dev/null 2>&1; then
+	printf 'user\nuser\n' | smbpasswd -a -s user >/dev/null 2>&1 || true
+fi
+uci set samba4.@samba[0].name='SercommS3'
+uci set samba4.@samba[0].description='Sercomm S3 NAS'
+uci set samba4.@samba[0].enable_extra_tuning='1'
+uci set samba4.@samba[0].macos='1'
+uci commit samba4
+
+echo "[4/6] Writing USB Storage & USB Network Hotplug Auto-Add scripts..."
+cat << 'EOF_USB' > /usr/sbin/s3-usb-sync
+#!/bin/sh
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+LOCK="/var/run/s3_usb_sync.lock"
+mkdir -p /mnt /var/run
+rm -f /tmp/s3_blk_cache
+exec 9>"$LOCK"
+flock -w 5 9 || exit 0
+
+for dev in /dev/sd[a-z][0-9]* /dev/mmcblk[0-9]p[0-9]* /dev/nvme[0-9]n[0-9]p[0-9]*; do
+	[ -b "$dev" ] || continue
+	bname="$(basename "$dev")"
+	mp="$(awk -v d="$dev" '$1==d{print $2; exit}' /proc/mounts)"
+	if [ -z "$mp" ]; then
+		mp="/mnt/$bname"
+		mkdir -p "$mp"
+		fstype="$(block info "$dev" 2>/dev/null | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')"
+		case "$fstype" in
+			exfat|vfat|ntfs|ntfs3) mount -o rw,utf8,umask=000 "$dev" "$mp" 2>/dev/null || mount -o rw "$dev" "$mp" 2>/dev/null || true ;;
+			*) mount -o rw "$dev" "$mp" 2>/dev/null || mount "$dev" "$mp" 2>/dev/null || true ;;
+		esac
+	fi
+done
+
+usb_list=""
+primary_mp=""
+while IFS='|' read -r dev mp fstype; do
+	[ -n "$mp" ] || continue
+	case "$mp" in /mnt/*) ;; *) continue ;; esac
+	binfo="$(block info "$dev" 2>/dev/null)"
+	lbl="$(echo "$binfo" | sed -n 's/.*LABEL="\([^"]*\)".*/\1/p' | tr -cd 'A-Za-z0-9_-')"
+	bdev="$(basename "$dev")"
+	usb_list="${usb_list}${dev}|${mp}|${fstype}|${lbl:-$bdev}
+"
+	if [ -z "$primary_mp" ]; then
+		primary_mp="$mp"
+	else
+		case "$fstype" in exfat|ntfs3|ntfs|vfat) primary_mp="$mp" ;; esac
+	fi
+done << EOF_MNT
+$(awk '$1 ~ /^\/dev\/(sd|mmcblk|nvme)/ && $2 ~ /^\/mnt\// {print $1"|"$2"|"$3}' /proc/mounts)
+EOF_MNT
+
+while uci -q delete samba4.@sambashare[0]; do :; done
+if [ -n "$primary_mp" ]; then
+	uci add samba4 sambashare >/dev/null
+	uci set samba4.@sambashare[-1].name='USB'
+	uci set samba4.@sambashare[-1].path="$primary_mp"
+	uci set samba4.@sambashare[-1].read_only='no'
+	uci set samba4.@sambashare[-1].guest_ok='no'
+	uci set samba4.@sambashare[-1].create_mask='0666'
+	uci set samba4.@sambashare[-1].dir_mask='0777'
+	uci set samba4.@sambashare[-1].force_root='1'
+	uci set samba4.@sambashare[-1].users='user'
+	OLDIFS="$IFS"; IFS='
+'
+	for row in $usb_list; do
+		IFS="$OLDIFS"
+		[ -n "$row" ] || continue
+		mp="$(echo "$row" | cut -d'|' -f2)"
+		lbl="$(echo "$row" | cut -d'|' -f4)"
+		[ "$mp" = "$primary_mp" ] && continue
+		[ -n "$lbl" ] || lbl="$(basename "$mp")"
+		[ "$lbl" = "USB" ] && lbl="USB_$(basename "$mp")"
+		uci add samba4 sambashare >/dev/null
+		uci set samba4.@sambashare[-1].name="$lbl"
+		uci set samba4.@sambashare[-1].path="$mp"
+		uci set samba4.@sambashare[-1].read_only='no'
+		uci set samba4.@sambashare[-1].guest_ok='no'
+		uci set samba4.@sambashare[-1].create_mask='0666'
+		uci set samba4.@sambashare[-1].dir_mask='0777'
+		uci set samba4.@sambashare[-1].force_root='1'
+		uci set samba4.@sambashare[-1].users='user'
+	done
+	IFS="$OLDIFS"
+fi
+uci commit samba4
+/etc/init.d/samba4 restart >/dev/null 2>&1 || true
+
+while uci -q delete minidlna.@minidlna[0].media_dir; do :; done 2>/dev/null || true
+if [ -n "$primary_mp" ]; then
+	OLDIFS="$IFS"; IFS='
+'
+	for row in $usb_list; do
+		IFS="$OLDIFS"
+		[ -n "$row" ] || continue
+		mp="$(echo "$row" | cut -d'|' -f2)"
+		uci add_list minidlna.config.media_dir="$mp" 2>/dev/null || true
+	done
+	IFS="$OLDIFS"
+else
+	uci add_list minidlna.config.media_dir="/mnt" 2>/dev/null || true
+fi
+uci commit minidlna
+/etc/init.d/minidlna restart >/dev/null 2>&1 || true
+EOF_USB
+chmod 755 /usr/sbin/s3-usb-sync
+
+cat << 'EOF_BLK' > /etc/hotplug.d/block/20-s3-usb
+#!/bin/sh
+case "$ACTION" in add|remove|change) ( sleep 2; /usr/sbin/s3-usb-sync ) </dev/null >/dev/null 2>&1 & ;; esac
+exit 0
+EOF_BLK
+chmod 755 /etc/hotplug.d/block/20-s3-usb
+
+if [ -z "$(uci -q get network.usbwan)" ]; then
+	uci set network.usbwan=interface
+	uci set network.usbwan.proto='dhcp'
+	uci set network.usbwan.metric='15'
+	uci commit network
+fi
+if ! uci -q get firewall.@zone[1].network | grep -qw 'usbwan'; then
+	uci add_list firewall.@zone[1].network='usbwan'
+	uci commit firewall
+fi
+
+cat << 'EOF_NET' > /etc/hotplug.d/net/20-s3-usbnet
+#!/bin/sh
+[ -n "$INTERFACE" ] || exit 0
+case "$INTERFACE" in lo|br-lan|eth0|wan|lan1|lan2|lan3|lan4|phy*|tailscale*|wg*|tun*) exit 0 ;; esac
+sysdev="$(readlink -f "/sys/class/net/$INTERFACE/device" 2>/dev/null || true)"
+case "$sysdev" in */usb*) ;; *) case "$INTERFACE" in usb*|wwan*|rndis*|eth1|eth2|enx*) ;; *) exit 0 ;; esac ;; esac
+if [ "$ACTION" = "add" ]; then
+	uci set network.usbwan=interface
+	uci set network.usbwan.device="$INTERFACE"
+	uci set network.usbwan.proto='dhcp'
+	uci set network.usbwan.metric='15'
+	uci commit network
+	/etc/init.d/network reload >/dev/null 2>&1 || true
+	ubus call network.interface.usbwan up >/dev/null 2>&1 || true
+elif [ "$ACTION" = "remove" ]; then
+	cur="$(uci -q get network.usbwan.device || echo '')"
+	[ "$cur" = "$INTERFACE" ] && ubus call network.interface.usbwan down >/dev/null 2>&1 || true
+fi
+exit 0
+EOF_NET
+chmod 755 /etc/hotplug.d/net/20-s3-usbnet
+
+echo "[5/6] Configuring Hardware NAT Offload, BBR, IRQ Balance & Clean PassWall2..."
+uci set network.globals.packet_steering='1'
+uci commit network
+uci set firewall.@defaults[0].flow_offloading='1'
+uci set firewall.@defaults[0].flow_offloading_hw='1'
+uci commit firewall
+/etc/init.d/firewall restart >/dev/null 2>&1 || true
+
+uci set irqbalance.irqbalance.enabled='1'
+uci commit irqbalance
+/etc/init.d/irqbalance enable >/dev/null 2>&1 || true
+/etc/init.d/irqbalance restart >/dev/null 2>&1 || true
+
+cat << 'EOF_BOOST' > /usr/sbin/s3-cpu-boost
+#!/bin/sh
+[ -w /proc/irq/20/smp_affinity ] && echo 2 > /proc/irq/20/smp_affinity 2>/dev/null || true
+[ -w /proc/irq/28/smp_affinity ] && echo 2 > /proc/irq/28/smp_affinity 2>/dev/null || true
+[ -w /proc/irq/31/smp_affinity ] && echo 4 > /proc/irq/31/smp_affinity 2>/dev/null || true
+[ -w /proc/irq/30/smp_affinity ] && echo 8 > /proc/irq/30/smp_affinity 2>/dev/null || true
+for rps in /sys/class/net/*/queues/rx-*/rps_cpus; do [ -w "$rps" ] && echo f > "$rps" 2>/dev/null || true; done
+for rfc in /sys/class/net/*/queues/rx-*/rps_flow_cnt; do [ -w "$rfc" ] && echo 4096 > "$rfc" 2>/dev/null || true; done
+echo 32768 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
+EOF_BOOST
+chmod 755 /usr/sbin/s3-cpu-boost
+
+cat << 'EOF_SYSCTL' > /etc/sysctl.d/99-s3-boost.conf
+vm.min_free_kbytes = 8192
+net.core.default_qdisc = fq_codel
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 4194304
+net.core.wmem_max = 4194304
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.ipv4.tcp_rmem = 4096 87380 4194304
+net.ipv4.tcp_wmem = 4096 65536 4194304
+net.core.netdev_max_backlog = 4096
+net.netfilter.nf_conntrack_max = 32768
+net.netfilter.nf_conntrack_tcp_timeout_established = 1800
+EOF_SYSCTL
+/etc/init.d/sysctl restart >/dev/null 2>&1 || true
+
+cat << 'EOF_RC' > /etc/rc.local
+/usr/sbin/s3-cpu-boost >/dev/null 2>&1 &
+/usr/sbin/s3-usb-sync >/dev/null 2>&1 &
+exit 0
+EOF_RC
+
+if [ -f /usr/lib/lua/luci/model/cbi/passwall2/client/global.lua ]; then
+	sed -i 's/\.\. s\.port \.\./.. (s.port or "") ../g' /usr/lib/lua/luci/model/cbi/passwall2/client/global.lua
+fi
+if [ -f /etc/init.d/passwall2 ] && ! grep -q 'GOGC=' /etc/init.d/passwall2; then
+	sed -i '/APP_FILE=/a export GOGC=250\nexport GOMEMLIMIT=135MiB' /etc/init.d/passwall2
+fi
+uci set passwall2.@global[0].enabled='0' 2>/dev/null || true
+uci set passwall2.@global_forwarding[0].tcp_proxy_way='tproxy' 2>/dev/null || true
+uci commit passwall2 2>/dev/null || true
+
+echo "[6/6] Installing Sercomm S3 Control Center UI & Router Cutouts..."
+mkdir -p /www/luci-static/s3 /www/luci-static/resources/view/status/include /www/luci-static/resources/view/network /www/luci-static/resources/view/services
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+[ -f "$SCRIPT_DIR/../assets/router/front.webp" ] && cp -f "$SCRIPT_DIR/../assets/router/front.webp" /www/luci-static/s3/front.webp
+[ -f "$SCRIPT_DIR/../assets/router/rear.webp" ] && cp -f "$SCRIPT_DIR/../assets/router/rear.webp" /www/luci-static/s3/rear.webp
+cat << 'EOF_RPCD' > /usr/libexec/rpcd/luci.s3hub
+#!/bin/sh
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+. /usr/share/libubox/jshn.sh
+
+is_running() {
+	pidof "$1" >/dev/null 2>&1 && echo 1 || echo 0
+}
+
+valid_user() {
+	case "$1" in
+		""|root|*[!a-zA-Z0-9_-]*) return 1 ;;
+	esac
+	[ "${#1}" -le 32 ]
+}
+
+case "$1" in
+"list")
+	json_init
+	json_add_object "getStatus"
+	json_close_object
+	json_add_object "getPorts"
+	json_close_object
+	json_add_object "netDiag"
+	json_close_object
+	json_add_object "controlPasswall"
+		json_add_string "action" "action"
+	json_close_object
+	json_add_object "scanWifi"
+		json_add_string "band" "band"
+	json_close_object
+	json_add_object "startScan"
+		json_add_string "band" "band"
+	json_close_object
+	json_add_object "getScan"
+	json_close_object
+	json_add_object "connectRepeater"
+		json_add_string "device" "device"
+		json_add_string "ssid" "ssid"
+		json_add_string "channel" "channel"
+		json_add_string "encryption" "encryption"
+		json_add_string "key" "key"
+	json_close_object
+	json_add_object "disconnectRepeater"
+	json_close_object
+	json_add_object "getSambaUsers"
+	json_close_object
+	json_add_object "setSambaUser"
+		json_add_string "username" "username"
+		json_add_string "password" "password"
+		json_add_int "require_auth" 1
+	json_close_object
+	json_add_object "delSambaUser"
+		json_add_string "username" "username"
+	json_close_object
+	json_dump
+	json_cleanup
+	;;
+"call")
+	case "$2" in
+	"controlPasswall")
+		read -r input
+		json_load "$input" || { printf '{"ok":0,"error":"invalid json"}\n'; exit 0; }
+		json_get_var act "action"
+		if [ "$act" = "stop" ]; then
+			uci set passwall2.@global[0].enabled='0'
+			uci commit passwall2
+			/etc/init.d/passwall2 stop >/dev/null 2>&1 || true
+			killall -9 xray chinadns-ng dns2socks microsocks sing-box hysteria 2>/dev/null || true
+			/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+			/etc/init.d/firewall reload >/dev/null 2>&1 || true
+			printf '{"ok":1,"enabled":0,"xray":0}\n'
+		elif [ "$act" = "start" ]; then
+			uci set passwall2.@global[0].enabled='1'
+			uci commit passwall2
+			/etc/init.d/passwall2 restart >/dev/null 2>&1 &
+			printf '{"ok":1,"enabled":1}\n'
+		else
+			printf '{"ok":0,"error":"unknown action"}\n'
+		fi
+		;;
+	"getPorts")
+		json_init
+		json_add_array "listeners"
+		lines="$(netstat -tulnp 2>/dev/null | awk 'NR>2 && ($1 ~ /^tcp/ || $1 ~ /^udp/) {
+			proto=$1; local=$4; prog=$NF;
+			n=split(local, a, ":"); port=a[n];
+			sub(":" port "$", "", local);
+			if (local=="") local="*";
+			sub(/^[0-9]+\//, "", prog);
+			print proto "|" local "|" port "|" prog
+		}' | sort -t'|' -k3,3n -k1,1 | uniq)"
+		OLDIFS="$IFS"
+		IFS='
+'
+		for row in $lines; do
+			IFS="$OLDIFS"
+			proto="$(echo "$row" | cut -d'|' -f1)"
+			addr="$(echo "$row" | cut -d'|' -f2)"
+			port="$(echo "$row" | cut -d'|' -f3)"
+			prog="$(echo "$row" | cut -d'|' -f4)"
+			[ -z "$port" ] && continue
+			json_add_object ""
+			json_add_string "proto" "$proto"
+			json_add_string "addr" "$addr"
+			json_add_string "port" "$port"
+			json_add_string "proc" "$prog"
+			json_close_object
+		done
+		IFS="$OLDIFS"
+		json_close_array
+
+		conns="$(cat /proc/net/nf_conntrack 2>/dev/null | wc -l || echo 0)"
+		rx_wan="$(cat /sys/class/net/wan/statistics/rx_bytes 2>/dev/null || echo 0)"
+		tx_wan="$(cat /sys/class/net/wan/statistics/tx_bytes 2>/dev/null || echo 0)"
+		rx_lan="$(cat /sys/class/net/br-lan/statistics/rx_bytes 2>/dev/null || echo 0)"
+		tx_lan="$(cat /sys/class/net/br-lan/statistics/tx_bytes 2>/dev/null || echo 0)"
+		wan_ip="$(ip -4 -o addr show dev wan 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+		lan_ip="$(ip -4 -o addr show dev br-lan 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+		ts_ip="$(ip -4 -o addr show dev tailscale0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+		gw="$(ip route show default 2>/dev/null | awk '{print $3 " (" $5 ")"}' | head -n1)"
+		clients="$(iw dev phy0-ap0 station dump 2>/dev/null | grep -c '^Station' || echo 0)"
+		clients5="$(iw dev phy1-ap0 station dump 2>/dev/null | grep -c '^Station' || echo 0)"
+
+		json_add_int "conntrack" "${conns:-0}"
+		json_add_string "wan_rx" "$rx_wan"
+		json_add_string "wan_tx" "$tx_wan"
+		json_add_string "lan_rx" "$rx_lan"
+		json_add_string "lan_tx" "$tx_lan"
+		json_add_string "wan_ip" "${wan_ip:-Disconnected}"
+		json_add_string "lan_ip" "${lan_ip:-192.168.1.1}"
+		json_add_string "ts_ip" "${ts_ip:-Not connected}"
+		json_add_string "gateway" "${gw:-None}"
+		json_add_int "wifi2g_clients" "${clients:-0}"
+		json_add_int "wifi5g_clients" "${clients5:-0}"
+		json_dump
+		json_cleanup
+		;;
+	"netDiag")
+		p_wan="$(ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 && echo 1 || echo 0)"
+		p_dns="$(nslookup google.com 127.0.0.1 >/dev/null 2>&1 && echo 1 || echo 0)"
+		printf '{"internet":%s,"dns":%s}\n' "$p_wan" "$p_dns"
+		;;
+	"startScan")
+		read -r input
+		req_band=""
+		if [ -n "$input" ]; then
+			json_load "$input" >/dev/null 2>&1 || true
+			json_get_var req_band "band"
+		fi
+		rm -f /tmp/s3_scan_done /tmp/s3_scan.json /tmp/s3_scan.tmp
+		(
+			export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+			. /usr/share/libubox/jshn.sh
+			devs="phy1-ap0 phy0-ap0"
+			[ "$req_band" = "5g" ] && devs="phy1-ap0"
+			[ "$req_band" = "2g" ] && devs="phy0-ap0"
+			json_init
+			json_add_int "done" 1
+			json_add_array "networks"
+			for dev in $devs; do
+				[ -d "/sys/class/net/$dev" ] || continue
+				radio="radio1"
+				[ "$dev" = "phy0-ap0" ] && radio="radio0"
+				raw_scan="$(iwinfo "$dev" scan 2>/dev/null || true)"
+				if [ -z "$raw_scan" ]; then
+					sleep 1
+					raw_scan="$(iwinfo "$dev" scan 2>/dev/null || true)"
+				fi
+				scan_out="$(printf '%s\n' "$raw_scan" | awk -v r="$radio" '
+				BEGIN { ssid=""; ch=""; sig="-99"; enc="psk2"; band="" }
+				/Cell [0-9]+/ {
+					if (ssid != "") printf "%s|%s|%s|%s|%s|%s\n", r, band, ch, sig, enc, ssid
+					ssid=""; ch=""; sig="-99"; enc="psk2"; band=""
+				}
+				/ESSID:/ { sub(/.*ESSID: "/, ""); sub(/"$/, ""); ssid=$0 }
+				/Band:/ {
+					if (match($0, /Band: [0-9.]+ GHz/)) band=substr($0, RSTART+6, RLENGTH-6)
+					if (match($0, /Channel: [0-9]+/)) ch=substr($0, RSTART+9, RLENGTH-9)
+				}
+				/Signal:/ {
+					if (match($0, /Signal: -?[0-9]+/)) sig=substr($0, RSTART+8, RLENGTH-8)
+				}
+				/Encryption:/ {
+					if (index($0, "none") > 0) enc="none";
+					else if (index($0, "SAE") > 0 && index($0, "PSK") > 0) enc="sae-mixed";
+					else if (index($0, "SAE") > 0) enc="sae";
+					else if (index($0, "mixed WPA/WPA2") > 0) enc="psk-mixed";
+					else enc="psk2";
+				}
+				END { if (ssid != "") printf "%s|%s|%s|%s|%s|%s\n", r, band, ch, sig, enc, ssid }')"
+				OLDIFS="$IFS"
+				IFS='
+'
+				for row in $scan_out; do
+					IFS="$OLDIFS"
+					r="$(echo "$row" | cut -d'|' -f1)"
+					band="$(echo "$row" | cut -d'|' -f2)"
+					ch="$(echo "$row" | cut -d'|' -f3)"
+					sig="$(echo "$row" | cut -d'|' -f4)"
+					enc="$(echo "$row" | cut -d'|' -f5)"
+					ssid="$(echo "$row" | cut -d'|' -f6-)"
+					[ -z "$ssid" ] && continue
+					[ "$ssid" = "unknown" ] && continue
+					json_add_object ""
+					json_add_string "radio" "$r"
+					json_add_string "band" "${band:-Wi-Fi}"
+					json_add_string "channel" "${ch:-auto}"
+					json_add_int "signal" "${sig:--99}"
+					json_add_string "encryption" "$enc"
+					json_add_string "ssid" "$ssid"
+					json_close_object
+				done
+				IFS="$OLDIFS"
+			done
+			json_close_array
+			json_dump > /tmp/s3_scan.tmp
+			json_cleanup
+			mv /tmp/s3_scan.tmp /tmp/s3_scan.json
+			touch /tmp/s3_scan_done
+		) </dev/null >/dev/null 2>&1 &
+		printf '{"started":1}\n'
+		;;
+	"getScan")
+		if [ -f /tmp/s3_scan_done ] && [ -s /tmp/s3_scan.json ]; then
+			cat /tmp/s3_scan.json
+		else
+			printf '{"done":0,"networks":[]}\n'
+		fi
+		;;
+	"scanWifi")
+		read -r input
+		json_load "$input" >/dev/null 2>&1 || true
+		json_get_var req_band "band"
+		devs="phy1-ap0 phy0-ap0"
+		[ "$req_band" = "5g" ] && devs="phy1-ap0"
+		[ "$req_band" = "2g" ] && devs="phy0-ap0"
+
+		json_init
+		json_add_array "networks"
+		for dev in $devs; do
+			[ -d "/sys/class/net/$dev" ] || continue
+			radio="radio1"
+			[ "$dev" = "phy0-ap0" ] && radio="radio0"
+			scan_out="$(iwinfo "$dev" scan 2>/dev/null | awk -v r="$radio" '
+			BEGIN { ssid=""; ch=""; sig="-99"; enc="psk2"; band="" }
+			/Cell [0-9]+/ {
+				if (ssid != "") printf "%s|%s|%s|%s|%s|%s\n", r, band, ch, sig, enc, ssid
+				ssid=""; ch=""; sig="-99"; enc="psk2"; band=""
+			}
+			/ESSID:/ { sub(/.*ESSID: "/, ""); sub(/"$/, ""); ssid=$0 }
+			/Band:/ {
+				if (match($0, /Band: [0-9.]+ GHz/)) band=substr($0, RSTART+6, RLENGTH-6)
+				if (match($0, /Channel: [0-9]+/)) ch=substr($0, RSTART+9, RLENGTH-9)
+			}
+			/Signal:/ {
+				if (match($0, /Signal: -?[0-9]+/)) sig=substr($0, RSTART+8, RLENGTH-8)
+			}
+			/Encryption:/ {
+				if (index($0, "none") > 0) enc="none";
+				else if (index($0, "SAE") > 0) enc="sae-mixed";
+				else enc="psk2";
+			}
+			END { if (ssid != "") printf "%s|%s|%s|%s|%s|%s\n", r, band, ch, sig, enc, ssid }')"
+			OLDIFS="$IFS"
+			IFS='
+'
+			for row in $scan_out; do
+				IFS="$OLDIFS"
+				r="$(echo "$row" | cut -d'|' -f1)"
+				band="$(echo "$row" | cut -d'|' -f2)"
+				ch="$(echo "$row" | cut -d'|' -f3)"
+				sig="$(echo "$row" | cut -d'|' -f4)"
+				enc="$(echo "$row" | cut -d'|' -f5)"
+				ssid="$(echo "$row" | cut -d'|' -f6-)"
+				[ -z "$ssid" ] && continue
+				json_add_object ""
+				json_add_string "radio" "$r"
+				json_add_string "band" "${band:-Wi-Fi}"
+				json_add_string "channel" "${ch:-auto}"
+				json_add_int "signal" "${sig:--99}"
+				json_add_string "encryption" "$enc"
+				json_add_string "ssid" "$ssid"
+				json_close_object
+			done
+			IFS="$OLDIFS"
+		done
+		json_close_array
+		json_dump
+		json_cleanup
+		;;
+	"connectRepeater")
+		read -r input
+		json_load "$input" || { printf '{"ok":0,"error":"invalid json"}\n'; exit 0; }
+		json_get_var rdev "device"
+		json_get_var rssid "ssid"
+		json_get_var rchan "channel"
+		json_get_var renc "encryption"
+		json_get_var rkey "key"
+		if [ -z "$rdev" ] || [ -z "$rssid" ]; then
+			printf '{"ok":0,"error":"Missing radio or SSID"}\n'
+			exit 0
+		fi
+		[ -z "$renc" ] && renc="psk2"
+		uci set wireless."$rdev".country='US'
+		if [ -n "$rchan" ] && [ "$rchan" != "auto" ]; then
+			uci set wireless."$rdev".channel="$rchan"
+		else
+			uci set wireless."$rdev".channel='auto'
+		fi
+		uci set wireless."$rdev".disabled='0'
+		uci -q delete wireless.trm_sta || true
+		uci set wireless.trm_sta=wifi-iface
+		uci set wireless.trm_sta.device="$rdev"
+		uci set wireless.trm_sta.network='trm_wwan'
+		uci set wireless.trm_sta.mode='sta'
+		uci set wireless.trm_sta.ssid="$rssid"
+		uci set wireless.trm_sta.encryption="$renc"
+		[ "$renc" != "none" ] && [ -n "$rkey" ] && uci set wireless.trm_sta.key="$rkey"
+		uci set wireless.trm_sta.disabled='0'
+		uci commit wireless
+
+		while uci -q delete travelmate.@uplink[0]; do :; done
+		uci add travelmate uplink >/dev/null
+		uci set travelmate.@uplink[0].device="$rdev"
+		uci set travelmate.@uplink[0].ssid="$rssid"
+		uci set travelmate.@uplink[0].enabled='1'
+		uci set travelmate.global.trm_enabled='1'
+		uci set travelmate.global.trm_iface='trm_wwan'
+		uci commit travelmate
+
+		(
+			wifi reload >/dev/null 2>&1 || true
+			sleep 2
+			/etc/init.d/travelmate enable >/dev/null 2>&1 || true
+			/etc/init.d/travelmate restart >/dev/null 2>&1 || true
+		) </dev/null >/dev/null 2>&1 &
+		printf '{"ok":1}\n'
+		;;
+	"disconnectRepeater")
+		uci -q delete wireless.trm_sta || true
+		uci commit wireless
+		uci set travelmate.global.trm_enabled='0'
+		uci commit travelmate
+		/etc/init.d/travelmate stop >/dev/null 2>&1 || true
+		/etc/init.d/travelmate disable >/dev/null 2>&1 || true
+		wifi reload >/dev/null 2>&1 || true
+		printf '{"ok":1}\n'
+		;;
+	"getSambaUsers")
+		json_init
+		json_add_array "users"
+		if [ -r /etc/samba/smbpasswd ]; then
+			for u in $(cut -d: -f1 /etc/samba/smbpasswd 2>/dev/null); do
+				[ -n "$u" ] && json_add_string "" "$u"
+			done
+		fi
+		json_close_array
+		json_add_string "guest_ok" "$(uci -q get samba4.@sambashare[0].guest_ok || echo yes)"
+		json_add_string "allowed_users" "$(uci -q get samba4.@sambashare[0].users || echo '')"
+		json_dump
+		json_cleanup
+		;;
+	"setSambaUser")
+		read -r input
+		json_load "$input" || { printf '{"ok":0,"error":"invalid json"}\n'; exit 0; }
+		json_get_var uname "username"
+		json_get_var upass "password"
+		json_get_var req_auth "require_auth"
+		if ! valid_user "$uname"; then
+			printf '{"ok":0,"error":"Username must be 1-32 letters/numbers/_/- and not root"}\n'
+			exit 0
+		fi
+		if [ -z "$upass" ]; then
+			printf '{"ok":0,"error":"Password cannot be empty"}\n'
+			exit 0
+		fi
+		if ! grep -q "^${uname}:" /etc/passwd 2>/dev/null; then
+			uid=1000
+			while grep -q ":${uid}:" /etc/passwd 2>/dev/null; do uid=$((uid + 1)); done
+			printf '%s:x:%d:1000:NAS:/tmp:/bin/false\n' "$uname" "$uid" >> /etc/passwd
+		fi
+		printf '%s\n%s\n' "$upass" "$upass" | smbpasswd -a -s "$uname" >/dev/null 2>&1 || {
+			printf '{"ok":0,"error":"smbpasswd failed"}\n'
+			exit 0
+		}
+		if [ "${req_auth:-1}" = "1" ]; then
+			uci set samba4.@sambashare[0].guest_ok='no'
+			cur="$(uci -q get samba4.@sambashare[0].users || echo '')"
+			case " $cur " in
+				*" $uname "*) ;;
+				*) uci set samba4.@sambashare[0].users="${cur:+$cur }$uname" ;;
+			esac
+		else
+			uci set samba4.@sambashare[0].guest_ok='yes'
+		fi
+		uci commit samba4
+		/etc/init.d/samba4 restart >/dev/null 2>&1 || true
+		printf '{"ok":1}\n'
+		;;
+	"delSambaUser")
+		read -r input
+		json_load "$input" || { printf '{"ok":0,"error":"invalid json"}\n'; exit 0; }
+		json_get_var uname "username"
+		if ! valid_user "$uname"; then
+			printf '{"ok":0,"error":"Invalid username"}\n'
+			exit 0
+		fi
+		smbpasswd -x "$uname" >/dev/null 2>&1 || true
+		cur="$(uci -q get samba4.@sambashare[0].users || echo '')"
+		new_users=""
+		for u in $cur; do
+			[ "$u" = "$uname" ] || new_users="${new_users:+$new_users }$u"
+		done
+		if [ -n "$new_users" ]; then
+			uci set samba4.@sambashare[0].users="$new_users"
+		else
+			uci -q delete samba4.@sambashare[0].users || true
+			uci set samba4.@sambashare[0].guest_ok='yes'
+		fi
+		uci commit samba4
+		/etc/init.d/samba4 restart >/dev/null 2>&1 || true
+		printf '{"ok":1}\n'
+		;;
+	"getStatus")
+		json_init
+		json_add_object "ports"
+		for p in wan lan1 lan2 lan3 lan4; do
+			c="0"; s="0"
+			[ -r "/sys/class/net/$p/carrier" ] && c="$(cat "/sys/class/net/$p/carrier" 2>/dev/null || echo 0)"
+			[ -r "/sys/class/net/$p/speed" ] && s="$(cat "/sys/class/net/$p/speed" 2>/dev/null || echo 0)"
+			json_add_object "$p"
+			json_add_int "up" "${c:-0}"
+			json_add_int "speed" "${s:-0}"
+			json_close_object
+		done
+		w2="0"; [ -d /sys/class/net/phy0-ap0 ] && [ "$(cat /sys/class/net/phy0-ap0/operstate 2>/dev/null)" = "up" ] && w2="1"
+		w5="0"; [ -d /sys/class/net/phy1-ap0 ] && [ "$(cat /sys/class/net/phy1-ap0/operstate 2>/dev/null)" = "up" ] && w5="1"
+		usb_up="0"; [ -b /dev/sda ] && usb_up="1"
+		json_add_int "wifi2g" "$w2"
+		json_add_int "wifi5g" "$w5"
+		json_add_int "usb" "$usb_up"
+		json_close_object
+
+		wan_ip="$(ip -4 -o addr show dev wan 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+		usbwan_dev="$(uci -q get network.usbwan.device || echo '')"
+		usbwan_ip=""
+		[ -n "$usbwan_dev" ] && usbwan_ip="$(ip -4 -o addr show dev "$usbwan_dev" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+		wwan_ssid="$(uci -q get wireless.trm_sta.ssid || echo '')"
+		wwan_dev="$(uci -q get wireless.trm_sta.device || echo '')"
+		wwan_if="$(uci -q get travelmate.global.trm_iface || echo 'trm_wwan')"
+		wwan_ip="$(ubus call "network.interface.$wwan_if" status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)"
+		json_add_object "uplink"
+		json_add_string "wan_ip" "${wan_ip:-}"
+		json_add_string "usbwan_dev" "${usbwan_dev:-}"
+		json_add_string "usbwan_ip" "${usbwan_ip:-}"
+		json_add_string "wwan_ssid" "${wwan_ssid:-}"
+		json_add_string "wwan_dev" "${wwan_dev:-}"
+		json_add_string "wwan_ip" "${wwan_ip:-}"
+		json_add_int "travelmate_enabled" "$(uci -q get travelmate.global.trm_enabled || echo 0)"
+		json_close_object
+
+		json_add_array "usb_mounts"
+		[ -f /tmp/s3_blk_cache ] || block info > /tmp/s3_blk_cache 2>/dev/null || true
+		for line in $(df -k | awk '$1 ~ /^\/dev\/(sd|mmcblk|nvme)/ {print $1"|"$2"|"$3"|"$4"|"$5"|"$6}'); do
+			dev="$(echo "$line" | cut -d'|' -f1)"
+			tot="$(echo "$line" | cut -d'|' -f2)"
+			usd="$(echo "$line" | cut -d'|' -f3)"
+			avl="$(echo "$line" | cut -d'|' -f4)"
+			pct="$(echo "$line" | cut -d'|' -f5 | tr -d '%')"
+			mp="$(echo "$line" | cut -d'|' -f6)"
+			binfo="$(grep -F "$dev:" /tmp/s3_blk_cache 2>/dev/null || true)"
+			if [ -z "$binfo" ]; then
+				block info > /tmp/s3_blk_cache 2>/dev/null || true
+				binfo="$(grep -F "$dev:" /tmp/s3_blk_cache 2>/dev/null || true)"
+			fi
+			fstype="$(echo "$binfo" | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')"
+			label="$(echo "$binfo" | sed -n 's/.*LABEL="\([^"]*\)".*/\1/p')"
+			json_add_object ""
+			json_add_string "device" "${dev:-unknown}"
+			json_add_string "mount" "$mp"
+			json_add_string "fstype" "${fstype:-usb}"
+			json_add_string "label" "${label:-$(basename "$mp")}"
+			json_add_int "total_kb" "${tot:-0}"
+			json_add_int "used_kb" "${usd:-0}"
+			json_add_int "avail_kb" "${avl:-0}"
+			json_add_int "pct" "${pct:-0}"
+			json_close_object
+		done
+		json_close_array
+
+		json_add_object "services"
+		ts_run="$(is_running tailscaled)"
+		ts_ip="$(ip -4 -o addr show dev tailscale0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+		json_add_object "tailscale"
+		json_add_int "running" "$ts_run"
+		json_add_string "ip" "${ts_ip:-Not logged in}"
+		json_close_object
+		json_add_int "samba4" "$(is_running smbd)"
+		json_add_int "minidlna" "$(is_running minidlnad)"
+
+		pw2_en="$(uci -q get passwall2.@global[0].enabled || echo 0)"
+		pw2_node="$(uci -q get passwall2.@global[0].node || echo nil)"
+		pw2_node_name=""
+		[ "$pw2_node" != "nil" ] && [ -n "$pw2_node" ] && pw2_node_name="$(uci -q get passwall2.$pw2_node.remarks || echo "$pw2_node")"
+		json_add_object "passwall2"
+		json_add_int "enabled" "${pw2_en:-0}"
+		json_add_string "node" "${pw2_node_name:-None}"
+		json_close_object
+
+		xray_run="$(is_running xray)"
+		[ -s /tmp/s3_xray_ver ] || xray version 2>/dev/null | head -n1 | awk '{print $2}' > /tmp/s3_xray_ver
+		xray_ver="$(cat /tmp/s3_xray_ver 2>/dev/null)"
+		json_add_object "xray"
+		json_add_int "running" "$xray_run"
+		json_add_string "version" "${xray_ver:-26.11.9}"
+		json_close_object
+
+		json_add_int "travelmate" "$(uci -q get travelmate.global.trm_enabled || echo 0)"
+		json_add_int "adblock" "$(uci -q get adblock-fast.config.enabled || echo 0)"
+		json_add_int "sqm" "$(uci -q get sqm.@queue[0].enabled || echo 0)"
+		json_add_int "aria2" "$(is_running aria2c)"
+		json_add_int "usteer" "$(is_running usteerd)"
+		json_add_int "ttyd" "$(is_running ttyd)"
+		json_add_int "nlbwmon" "$(is_running nlbwmon)"
+		json_add_int "upnp" "$(is_running miniupnpd)"
+
+		port_cnt="$(awk 'FNR>1 && ($4=="0A" || FILENAME ~ /udp/)' /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6 2>/dev/null | wc -l || echo 0)"
+		json_add_int "open_ports" "${port_cnt:-0}"
+
+		zram_tot="$(awk '/zram0/{print $3}' /proc/swaps 2>/dev/null)"
+		zram_usd="$(awk '/zram0/{print $4}' /proc/swaps 2>/dev/null)"
+		json_add_object "zram"
+		json_add_int "total_kb" "${zram_tot:-0}"
+		json_add_int "used_kb" "${zram_usd:-0}"
+		json_close_object
+
+		tproxy_ok="0"; lsmod | grep -q nft_tproxy && tproxy_ok="1"
+		sock_ok="0"; lsmod | grep -q nft_socket && sock_ok="1"
+		json_add_int "nft_tproxy" "$tproxy_ok"
+		json_add_int "nft_socket" "$sock_ok"
+		json_add_string "pw2_log" "$(tail -n 15 /tmp/log/passwall2.log 2>/dev/null || echo 'PassWall2 log empty (not started yet).')"
+		json_close_object
+
+		ov_line="$(df -k /overlay 2>/dev/null | tail -n 1)"
+		json_add_object "overlay"
+		json_add_int "total_kb" "$(echo "$ov_line" | awk '{print $2}')"
+		json_add_int "used_kb" "$(echo "$ov_line" | awk '{print $3}')"
+		json_add_int "avail_kb" "$(echo "$ov_line" | awk '{print $4}')"
+		json_add_int "pct" "$(echo "$ov_line" | awk '{print $5}' | tr -d '%')"
+		json_close_object
+
+		# Live CPU (%) from /proc/stat delta + loadavg + /proc/meminfo
+		read -r _ u n s id iw irq sirq st _ < /proc/stat
+		cpu_idle=$(( ${id:-0} + ${iw:-0} ))
+		cpu_tot=$(( ${u:-0} + ${n:-0} + ${s:-0} + cpu_idle + ${irq:-0} + ${sirq:-0} + ${st:-0} ))
+		if [ ! -f /tmp/s3_cpu_prev ]; then
+			printf '%s %s\n' "$cpu_tot" "$cpu_idle" > /tmp/s3_cpu_prev
+			sleep 1 2>/dev/null || true
+			read -r _ u n s id iw irq sirq st _ < /proc/stat
+			cpu_idle=$(( ${id:-0} + ${iw:-0} ))
+			cpu_tot=$(( ${u:-0} + ${n:-0} + ${s:-0} + cpu_idle + ${irq:-0} + ${sirq:-0} + ${st:-0} ))
+		fi
+		read -r prev_tot prev_idle < /tmp/s3_cpu_prev 2>/dev/null || { prev_tot=0; prev_idle=0; }
+		printf '%s %s\n' "$cpu_tot" "$cpu_idle" > /tmp/s3_cpu_prev
+		dtot=$(( cpu_tot - prev_tot ))
+		didle=$(( cpu_idle - prev_idle ))
+		if [ "$dtot" -gt 0 ]; then
+			cpu_pct=$(( ( (dtot - didle) * 100 ) / dtot ))
+			[ "$cpu_pct" -lt 0 ] && cpu_pct=0
+			[ "$cpu_pct" -gt 100 ] && cpu_pct=100
+		else
+			cpu_pct=0
+		fi
+		load1="$(awk '{print $1}' /proc/loadavg 2>/dev/null || echo '0.00')"
+		mem_tot="$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+		mem_avl="$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+		mem_usd=$(( ${mem_tot:-0} - ${mem_avl:-0} ))
+		[ "$mem_usd" -lt 0 ] && mem_usd=0
+		mem_pct=0
+		[ "${mem_tot:-0}" -gt 0 ] && mem_pct=$(( (mem_usd * 100) / mem_tot ))
+		temp_c=""
+		for tf in /sys/class/thermal/thermal_zone*/temp /sys/class/hwmon/hwmon*/temp1_input; do
+			[ -r "$tf" ] || continue
+			tv="$(cat "$tf" 2>/dev/null || echo '')"
+			if [ -n "$tv" ] && [ "$tv" -gt 1000 ] 2>/dev/null; then
+				temp_c=$(( tv / 1000 ))
+				temp_src="$(cat "$(dirname "$tf")/name" "$(dirname "$tf")/type" 2>/dev/null | head -n1)"
+				break
+			fi
+		done
+		json_add_object "sys"
+		json_add_int "cpu_pct" "${cpu_pct:-0}"
+		json_add_string "load1" "${load1:-0.00}"
+		json_add_int "mem_total_kb" "${mem_tot:-0}"
+		json_add_int "mem_used_kb" "${mem_usd:-0}"
+		json_add_int "mem_pct" "${mem_pct:-0}"
+		json_add_int "temp_c" "${temp_c:-0}"
+		json_add_string "temp_src" "${temp_src:-none}"
+		json_close_object
+
+		json_dump
+		json_cleanup
+		;;
+	esac
+	;;
+esac
+
+EOF_RPCD
+chmod 755 /usr/libexec/rpcd/luci.s3hub
+
+cat << 'EOF_ACL' > /usr/share/rpcd/acl.d/luci-app-s3hub.json
+{
+	"luci-app-s3hub": {
+		"description": "Grant access to Sercomm S3 Hub, Network/Port Analysis, PassWall2 control, Wi-Fi Repeater, and NAS Password manager",
+		"read": {
+			"ubus": {
+				"luci.s3hub": [ "getStatus", "getPorts", "netDiag", "scanWifi", "startScan", "getScan", "getSambaUsers" ]
+			},
+			"uci": [ "passwall2", "samba4", "minidlna", "adblock-fast", "travelmate", "sqm", "wireless", "network" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.s3hub": [ "controlPasswall", "connectRepeater", "disconnectRepeater", "setSambaUser", "delSambaUser" ]
+			},
+			"uci": [ "passwall2", "samba4", "travelmate", "wireless" ]
+		}
+	}
+}
+
+EOF_ACL
+
+cat << 'EOF_MENU' > /usr/share/luci/menu.d/luci-app-s3hub.json
+{
+	"admin/status/netports": {
+		"title": "Network & Ports",
+		"order": 84,
+		"action": {
+			"type": "view",
+			"path": "status/netports"
+		},
+		"depends": {
+			"acl": [ "luci-app-s3hub" ]
+		}
+	},
+	"admin/status/passwall2": {
+		"title": "PassWall2",
+		"order": 85,
+		"action": {
+			"type": "view",
+			"path": "status/passwall"
+		},
+		"depends": {
+			"acl": [ "luci-app-s3hub" ]
+		}
+	},
+	"admin/network/apmode": {
+		"title": "AP & Wi-Fi Extender",
+		"order": 25,
+		"action": {
+			"type": "view",
+			"path": "network/apmode"
+		},
+		"depends": {
+			"acl": [ "luci-app-s3hub" ]
+		}
+	},
+	"admin/services/naspassword": {
+		"title": "NAS Password",
+		"order": 86,
+		"action": {
+			"type": "view",
+			"path": "services/naspassword"
+		},
+		"depends": {
+			"acl": [ "luci-app-s3hub" ]
+		}
+	}
+}
+
+EOF_MENU
+
+cat << 'EOF_HUB' > /www/luci-static/resources/view/status/include/05_s3_hub.js
+'use strict';
+'require baseclass';
+'require rpc';
+'require ui';
+'require poll';
+
+var callS3Hub = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'getStatus',
+	expect: {}
+});
+
+var callControlPW = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'controlPasswall',
+	params: [ 'action' ],
+	expect: {}
+});
+
+function fmtKB(kb) {
+	var n = Number(kb) || 0;
+	if (n >= 1048576) return (n / 1048576).toFixed(2) + ' GiB';
+	if (n >= 1024) return (n / 1024).toFixed(1) + ' MiB';
+	return n + ' KiB';
+}
+
+function mkSvg(w, h, viewBox, inner, maxW) {
+	var wrap = document.createElement('div');
+	wrap.style.cssText = 'display:flex;align-items:center;justify-content:center;width:100%;';
+	var style = maxW ? ('width:100%;max-width:' + maxW + 'px;height:auto;display:block;margin:0 auto;') : 'display:block;flex-shrink:0;';
+	wrap.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="' + h + '" viewBox="' + viewBox + '" style="' + style + '">' + inner + '</svg>';
+	return maxW ? wrap : wrap.firstChild;
+}
+
+function dot(state) {
+	var c = state === 'on' ? '#10b981' : (state === 'warn' ? '#f59e0b' : (state === 'info' ? '#06b6d4' : '#64748b'));
+	var glow = (state === 'off') ? '' : ('box-shadow:0 0 7px ' + c + ';');
+	return E('span', {
+		'style': 'display:inline-block;width:7px;height:7px;border-radius:50%;background:' + c + ';margin-right:5px;flex-shrink:0;' + glow
+	});
+}
+
+function pill(text, state) {
+	var bg = state === 'on' ? 'rgba(16,185,129,0.14)' : (state === 'warn' ? 'rgba(245,158,11,0.15)' : 'rgba(148,163,184,0.14)');
+	var fg = state === 'on' ? '#34d399' : (state === 'warn' ? '#fbbf24' : '#94a3b8');
+	return E('span', {
+		'style': 'display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600;background:' + bg + ';color:' + fg + ';white-space:nowrap;'
+	}, [ dot(state), text ]);
+}
+
+function portChip(label, info, isUsb) {
+	var up = isUsb ? !!info : !!(info && info.up);
+	var spd = isUsb ? (up ? 'IN' : 'OFF') : (up ? (info.speed >= 1000 ? '1G' : (info.speed + 'M')) : 'OFF');
+	var state = !up ? 'off' : (isUsb ? 'info' : (info.speed >= 1000 ? 'on' : 'warn'));
+	var bd = up ? (isUsb ? 'rgba(6,182,212,0.4)' : 'rgba(16,185,129,0.4)') : 'rgba(148,163,184,0.2)';
+	var bg = up ? (isUsb ? 'rgba(6,182,212,0.12)' : 'rgba(16,185,129,0.12)') : 'rgba(148,163,184,0.06)';
+	return E('span', {
+		'style': 'display:inline-flex;align-items:center;gap:2px;padding:3px 7px;border-radius:7px;font-size:10px;font-weight:600;border:1px solid ' + bd + ';background:' + bg + ';white-space:nowrap;'
+	}, [
+		dot(state),
+		E('span', { 'style': 'opacity:.9;' }, label),
+		E('span', { 'style': 'opacity:.65;margin-left:3px;font-size:9.5px;' }, spd)
+	]);
+}
+
+function miniBar(pct, grad) {
+	var p = Math.max(2, Math.min(100, Number(pct) || 0));
+	return E('div', {
+		'style': 'width:100%;height:5px;border-radius:999px;background:rgba(148,163,184,0.18);overflow:hidden;margin-top:9px;'
+	}, E('div', {
+		'style': 'width:' + p + '%;height:100%;border-radius:999px;background:' + grad + ';'
+	}));
+}
+
+function linkPill(label, href, accent) {
+	return E('a', {
+		'href': href,
+		'class': accent ? 's3-btn s3-btn-accent' : 's3-btn'
+	}, label);
+}
+
+function buildHubContent(st) {
+	var ports = st.ports || {};
+	var svcs = st.services || {};
+	var usbs = st.usb_mounts || [];
+	var ov = st.overlay || {};
+	var sys = st.sys || {};
+	var zram = svcs.zram || {};
+	var up = st.uplink || {};
+	var pw2 = svcs.passwall2 || {};
+	var xr = svcs.xray || {};
+	var ts = svcs.tailscale || {};
+
+	var cpuPct = Math.max(0, Math.min(100, Number(sys.cpu_pct) || 0));
+	var cpuCol = cpuPct >= 85 ? '#ef4444' : (cpuPct >= 55 ? '#f59e0b' : '#10b981');
+	var cpuState = cpuPct >= 55 ? 'warn' : 'on';
+	var tempC = Number(sys.temp_c) || 0;
+	var tempTxt = tempC > 0 ? (' • ' + tempC + '°C') : '';
+
+	var wanLed = (ports.wan && ports.wan.up) ? '#38bdf8' : '#64748b';
+	var wifiLed = (ports.wifi2g || ports.wifi5g) ? '#10b981' : '#64748b';
+
+	// 1. Front Photo (centered) + Live SVG LED Overlay aligned to bottom physical LED icons
+	var frontCard = E('div', { 'class': 's3-card' }, [
+		E('div', { 'class': 's3-card-hd' }, [
+			E('span', { 'style': 'font-size:11.5px;font-weight:700;letter-spacing:.05em;opacity:.85;' }, 'SERCOMM S3 • FRONT'),
+			pill('CPU ' + cpuPct + '%' + tempTxt, cpuState)
+		]),
+		E('div', { 'style': 'flex:1;display:flex;align-items:center;justify-content:center;padding:4px 0;' },
+			mkSvg(420, 325, '0 0 420 325',
+				'<defs>' +
+				'<filter id="ledGlow" x="-100%" y="-100%" width="300%" height="300%">' +
+				'<feGaussianBlur stdDeviation="3.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>' +
+				'</filter>' +
+				'</defs>' +
+				'<image href="/luci-static/s3/front.webp?v=10" x="0" y="0" width="420" height="325"/>' +
+				'<circle cx="171" cy="297" r="4.5" fill="#10b981" filter="url(#ledGlow)"/>' +
+				'<circle cx="206.5" cy="297" r="4.5" fill="' + wanLed + '" ' + (ports.wan && ports.wan.up ? 'filter="url(#ledGlow)"' : 'opacity="0.45"') + '/>' +
+				'<circle cx="242" cy="297" r="4.5" fill="' + wifiLed + '" ' + ((ports.wifi2g || ports.wifi5g) ? 'filter="url(#ledGlow)"' : 'opacity="0.45"') + '/>',
+				315
+			)
+		),
+		E('div', { 'class': 's3-leds' }, [
+			portChip('PWR', true, true),
+			portChip('WAN', ports.wan, false),
+			portChip('2.4G', ports.wifi2g, true),
+			portChip('5G', ports.wifi5g, true),
+			portChip('USB3', ports.usb, true)
+		])
+	]);
+
+	// 2. Rear Photo (centered) + Live Glowing Port Highlights directly on physical jacks
+	function portJackGlow(cx, info) {
+		var up = !!(info && info.up);
+		var col = !up ? '#64748b' : ((info.speed >= 1000) ? '#10b981' : '#f59e0b');
+		if (!up) {
+			return '<circle cx="' + cx + '" cy="283" r="2.8" fill="#475569" opacity="0.7"/>';
+		}
+		return '<rect x="' + (cx - 15.5) + '" y="263" width="31" height="40" rx="3.5" fill="' + col + '" fill-opacity="0.22" stroke="' + col + '" stroke-width="2.5" filter="url(#ledGlow2)"/>' +
+			'<circle cx="' + cx + '" cy="270" r="3.2" fill="' + col + '" filter="url(#ledGlow2)"/>';
+	}
+
+	var rearCard = E('div', { 'class': 's3-card' }, [
+		E('div', { 'class': 's3-card-hd' }, [
+			E('span', { 'style': 'font-size:11.5px;font-weight:700;letter-spacing:.05em;opacity:.85;' }, 'SERCOMM S3 • REAR PORTS'),
+			pill('OpenWrt 25.12.6', 'on')
+		]),
+		E('div', { 'style': 'flex:1;display:flex;align-items:center;justify-content:center;padding:4px 0;' },
+			mkSvg(420, 328, '0 0 420 328',
+				'<defs>' +
+				'<filter id="ledGlow2" x="-100%" y="-100%" width="300%" height="300%">' +
+				'<feGaussianBlur stdDeviation="3" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>' +
+				'</filter>' +
+				'</defs>' +
+				'<image href="/luci-static/s3/rear.webp?v=10" x="0" y="0" width="420" height="328"/>' +
+				'<rect x="130" y="102" width="160" height="92" rx="7" fill="#0f172a" stroke="rgba(148,163,184,0.35)" stroke-width="1"/>' +
+				'<text x="210" y="126" text-anchor="middle" fill="#f8fafc" font-size="10.2" font-weight="700" font-family="sans-serif">SERCOMM S3 AC2100</text>' +
+				'<text x="210" y="142" text-anchor="middle" fill="#94a3b8" font-size="8.4" font-family="sans-serif">OpenWrt 25.12.6 • MT7621AT</text>' +
+				'<line x1="145" y1="153" x2="275" y2="153" stroke="rgba(148,163,184,0.25)" stroke-width="1"/>' +
+				'<text x="210" y="168" text-anchor="middle" fill="#e2e8f0" font-size="8.8" font-weight="600" font-family="sans-serif">Wi-Fi: ETI1571D0 / _5G</text>' +
+				'<text x="210" y="183" text-anchor="middle" fill="#38bdf8" font-size="8.8" font-weight="700" font-family="sans-serif">LAN: 192.168.1.1</text>' +
+				(ports.usb
+					? '<rect x="162" y="263" width="19" height="40" rx="3" fill="rgba(6,182,212,0.24)" stroke="#06b6d4" stroke-width="2.5" filter="url(#ledGlow2)"/>'
+					: '<circle cx="171.5" cy="283" r="2.8" fill="#475569" opacity="0.7"/>') +
+				portJackGlow(217, ports.wan) +
+				portJackGlow(255, ports.lan1) +
+				portJackGlow(290.5, ports.lan2) +
+				portJackGlow(325.5, ports.lan3) +
+				portJackGlow(360, ports.lan4),
+				318
+			)
+		),
+		E('div', { 'class': 's3-leds' }, [
+			portChip('USB3', ports.usb, true),
+			portChip('WAN', ports.wan, false),
+			portChip('LAN1', ports.lan1, false),
+			portChip('LAN2', ports.lan2, false),
+			portChip('LAN3', ports.lan3, false),
+			portChip('LAN4', ports.lan4, false)
+		])
+	]);
+
+	var panelsRow = E('div', { 'class': 's3-panels' }, [ frontCard, rearCard ]);
+
+	// Storage Row with sleek metallic USB Pen SVG
+	var usbPenSvg =
+		'<defs><linearGradient id="usbGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0284c7"/><stop offset="100%" stop-color="#1e40af"/></linearGradient></defs>' +
+		'<rect x="8" y="2" width="12" height="8" rx="1.5" fill="#cbd5e1"/>' +
+		'<rect x="10.5" y="4.5" width="2.5" height="3" rx="0.5" fill="#475569"/>' +
+		'<rect x="15" y="4.5" width="2.5" height="3" rx="0.5" fill="#475569"/>' +
+		'<rect x="5" y="9" width="18" height="17" rx="3.5" fill="url(#usbGrad)" stroke="#38bdf8" stroke-width="0.8"/>' +
+		'<circle cx="14" cy="18" r="2.2" fill="#e0f2fe"/>';
+
+	var storageCards = [];
+	if (usbs.length === 0) {
+		storageCards.push(E('div', { 'class': 's3-card', 'style': 'flex-direction:row;align-items:center;gap:12px;' }, [
+			mkSvg(28, 28, '0 0 28 28', usbPenSvg, false),
+			E('div', {}, [
+				E('div', { 'style': 'font-weight:700;font-size:13px;' }, _('No USB Drive Mounted')),
+				E('div', { 'style': 'font-size:11.5px;opacity:.72;' }, _('Supports exFAT, NTFS, FAT32, ext4, HFS+'))
+			])
+		]));
+	} else {
+		usbs.forEach(function(u) {
+			storageCards.push(E('div', { 'class': 's3-card' }, [
+				E('div', { 'class': 's3-card-hd' }, [
+					E('div', { 'style': 'display:flex;align-items:center;gap:8px;font-weight:700;font-size:13px;min-width:0;' }, [
+						mkSvg(24, 24, '0 0 28 28', usbPenSvg, false),
+						E('span', { 'style': 'overflow:hidden;text-overflow:ellipsis;' }, u.label)
+					]),
+					pill(u.fstype.toUpperCase() + ' • ' + u.mount, 'on')
+				]),
+				E('div', { 'style': 'font-size:11.5px;opacity:.75;margin-top:6px;' },
+					fmtKB(u.used_kb) + ' / ' + fmtKB(u.total_kb) + '  (' + fmtKB(u.avail_kb) + ' free)'),
+				miniBar(u.pct, 'linear-gradient(90deg,#06b6d4,#3b82f6)')
+			]));
+		});
+	}
+
+	storageCards.push(E('div', { 'class': 's3-card' }, [
+		E('div', { 'class': 's3-card-hd' }, [
+			E('span', { 'style': 'font-weight:700;font-size:13px;' }, _('Internal Flash & ZRAM')),
+			pill(fmtKB(ov.avail_kb) + ' free', 'on')
+		]),
+		E('div', { 'style': 'font-size:11.5px;opacity:.75;margin-top:6px;' },
+			fmtKB(ov.used_kb) + ' / ' + fmtKB(ov.total_kb) + '  •  ZRAM: ' + fmtKB(zram.total_kb)),
+		miniBar(ov.pct, 'linear-gradient(90deg,#6366f1,#8b5cf6)')
+	]));
+
+	var circ = 138.23;
+	var dash = ((cpuPct / 100) * circ).toFixed(1);
+	var cpuGaugeSvg =
+		'<circle cx="28" cy="28" r="22" fill="none" stroke="rgba(148,163,184,0.18)" stroke-width="5"/>' +
+		'<circle cx="28" cy="28" r="22" fill="none" stroke="' + cpuCol + '" stroke-width="5" stroke-linecap="round" ' +
+		'stroke-dasharray="' + dash + ' ' + circ + '" transform="rotate(-90 28 28)"/>' +
+		'<text x="28" y="31.5" text-anchor="middle" fill="' + cpuCol + '" font-size="11.5" font-weight="700" font-family="sans-serif">' + cpuPct + '%</text>';
+
+	var memPct = Number(sys.mem_pct) || 0;
+	var tempPill = tempC > 0 ? (tempC + '°C (' + (sys.temp_src || 'sensor') + ')') : ('Load ' + (sys.load1 || '0.00'));
+	var tempState = (tempC >= 78 || cpuPct >= 55) ? 'warn' : 'on';
+	storageCards.push(E('div', { 'class': 's3-card' }, [
+		E('div', { 'class': 's3-card-hd' }, [
+			E('span', { 'style': 'font-weight:700;font-size:13px;' }, _('CPU, Temp & RAM')),
+			pill(tempPill, tempState)
+		]),
+		E('div', { 'style': 'display:flex;align-items:center;gap:12px;margin-top:4px;' }, [
+			mkSvg(56, 56, '0 0 56 56', cpuGaugeSvg, false),
+			E('div', { 'style': 'flex:1;min-width:0;' }, [
+				E('div', { 'style': 'font-size:11.5px;font-weight:600;' }, 'MT7621AT 880MHz • Load ' + (sys.load1 || '0.00')),
+				E('div', { 'style': 'font-size:11px;opacity:.75;margin-top:3px;' },
+					'RAM: ' + fmtKB(sys.mem_used_kb) + ' / ' + fmtKB(sys.mem_total_kb) + ' (' + memPct + '%)'),
+				miniBar(memPct, 'linear-gradient(90deg,' + cpuCol + ',#38bdf8)')
+			])
+		])
+	]));
+
+	var storageRow = E('div', { 'class': 's3-storage' }, storageCards);
+
+	var wanText = (ports.wan && ports.wan.up)
+		? ('Wired WAN' + (up.wan_ip ? (' • ' + up.wan_ip) : ''))
+		: (up.usbwan_ip
+			? ('USB Net (' + (up.usbwan_dev || 'usb') + ') • ' + up.usbwan_ip)
+			: (up.wwan_ssid ? ('Wi-Fi Extender: ' + up.wwan_ssid) : 'No WAN • Scan Wi-Fi'));
+	var wanOk = (ports.wan && ports.wan.up) || !!up.usbwan_ip || !!up.wwan_ip;
+
+	var pwOn = !!(pw2.enabled || xr.running);
+	var pwToggleBtn = E('button', {
+		'class': pwOn ? 's3-btn s3-btn-stop' : 's3-btn s3-btn-start',
+		'click': function(ev) {
+			ev.preventDefault();
+			var act = pwOn ? 'stop' : 'start';
+			callControlPW(act).then(function() {
+				ui.addNotification(null, E('p', act === 'stop' ? _('PassWall2 & Xray Core stopped.') : _('PassWall2 starting...')), 'info');
+				setTimeout(function() { window.location.reload(); }, 900);
+			});
+		}
+	}, pwOn ? _('Stop PassWall2 & Xray') : _('Start PassWall2'));
+
+	var grid = E('div', { 'class': 's3-grid' }, [
+		E('div', { 'class': 's3-card' }, [
+			E('div', {}, [
+				E('div', { 'class': 's3-card-hd' }, [
+					E('strong', { 'style': 'font-size:13px;' }, _('AP & Wi-Fi Extender')),
+					pill(wanOk ? 'Online' : 'Standby', wanOk ? 'on' : 'warn')
+				]),
+				E('div', { 'style': 'font-size:11.5px;opacity:.75;margin:6px 0 12px;' }, wanText)
+			]),
+			E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
+				linkPill(_('Scan Wi-Fi / AP Mode'), L.url('admin/network/apmode'), true),
+				linkPill(_('Wireless'), L.url('admin/network/wireless'), false)
+			])
+		]),
+		E('div', { 'class': 's3-card' }, [
+			E('div', {}, [
+				E('div', { 'class': 's3-card-hd' }, [
+					E('strong', { 'style': 'font-size:13px;' }, _('PassWall2 & Xray')),
+					pill(pwOn ? (xr.running ? 'Xray Running' : 'Enabled') : 'Stopped', pwOn ? 'on' : 'off')
+				]),
+				E('div', { 'style': 'font-size:11.5px;opacity:.75;margin:6px 0 12px;' }, 'Node: ' + (pw2.node || 'None') + ' • Xray ' + (xr.version || '26.11.9'))
+			]),
+			E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
+				pwToggleBtn,
+				linkPill(_('Settings'), L.url('admin/services/passwall2'), false),
+				linkPill(_('Logs'), L.url('admin/status/passwall2'), false)
+			])
+		]),
+		E('div', { 'class': 's3-card' }, [
+			E('div', {}, [
+				E('div', { 'class': 's3-card-hd' }, [
+					E('strong', { 'style': 'font-size:13px;' }, _('Tailscale VPN')),
+					pill((ts.ip && ts.ip.indexOf('100.') === 0) ? ts.ip : 'Need Login', (ts.ip && ts.ip.indexOf('100.') === 0) ? 'on' : 'warn')
+				]),
+				E('div', { 'style': 'font-size:11.5px;opacity:.75;margin:6px 0 12px;' }, _('Remote access to Router, NAS & Home LAN'))
+			]),
+			E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
+				linkPill(_('Open Tailscale'), L.url('admin/services/tailscale'), true)
+			])
+		]),
+		E('div', { 'class': 's3-card' }, [
+			E('div', {}, [
+				E('div', { 'class': 's3-card-hd' }, [
+					E('strong', { 'style': 'font-size:13px;' }, _('NAS & Media Server')),
+					pill((svcs.samba4 && svcs.minidlna) ? 'Active' : 'Check', (svcs.samba4 && svcs.minidlna) ? 'on' : 'warn')
+				]),
+				E('div', { 'style': 'font-size:11.5px;opacity:.75;margin:6px 0 12px;' }, '\\\\192.168.1.1\\USB (user) • DLNA :8200')
+			]),
+			E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
+				linkPill(_('NAS Password'), L.url('admin/services/naspassword'), true),
+				linkPill(_('Files'), L.url('admin/system/filemanager'), false),
+				linkPill(_('Media'), L.url('admin/services/minidlna'), false)
+			])
+		]),
+		E('div', { 'class': 's3-card' }, [
+			E('div', {}, [
+				E('div', { 'class': 's3-card-hd' }, [
+					E('strong', { 'style': 'font-size:13px;' }, _('Network & Port Analysis')),
+					pill((svcs.open_ports || 0) + ' Listeners', 'on')
+				]),
+				E('div', { 'style': 'font-size:11.5px;opacity:.75;margin:6px 0 12px;' }, _('Inspect every TCP/UDP port, daemon & connection'))
+			]),
+			E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
+				linkPill(_('Port Inspector'), L.url('admin/status/netports'), true),
+				linkPill(_('Traffic'), L.url('admin/services/nlbwmon'), false)
+			])
+		]),
+		E('div', { 'class': 's3-card' }, [
+			E('div', {}, [
+				E('div', { 'class': 's3-card-hd' }, [
+					E('strong', { 'style': 'font-size:13px;' }, _('Protection & Tools')),
+					pill('Ready', 'on')
+				]),
+				E('div', { 'style': 'font-size:11.5px;opacity:.75;margin:6px 0 12px;' }, _('AdBlock, SQM QoS, Aria2, Web Terminal & Mounts'))
+			]),
+			E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
+				linkPill(_('AdBlock'), L.url('admin/services/adblock-fast'), false),
+				linkPill(_('SQM'), L.url('admin/network/sqm'), false),
+				linkPill(_('Aria2'), L.url('admin/services/aria2'), false),
+				linkPill(_('Terminal'), L.url('admin/services/ttyd'), false)
+			])
+		])
+	]);
+
+	return [panelsRow, storageRow, grid];
+}
+
+return baseclass.extend({
+	title: _('Sercomm S3 Control Center'),
+
+	load: function() {
+		return L.resolveDefault(callS3Hub(), {});
+	},
+
+	render: function(st) {
+		var css = E('style', {},
+			'.s3-wrap,.s3-wrap *{box-sizing:border-box;}' +
+			'.s3-wrap{width:100%;max-width:100%;overflow:hidden;display:flex;flex-direction:column;gap:12px;}' +
+			'.s3-panels{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px;width:100%;}' +
+			'.s3-storage{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:9px;width:100%;}' +
+			'.s3-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;width:100%;}' +
+			'@media(max-width:1020px){.s3-grid{grid-template-columns:repeat(3,minmax(0,1fr));}}' +
+			'@media(max-width:640px){.s3-grid{grid-template-columns:1fr;}}' +
+			'.s3-card{min-width:0;max-width:100%;overflow:hidden;border-radius:14px;border:1px solid rgba(148,163,184,0.18);background:rgba(148,163,184,0.04);padding:10px 10px;display:flex;flex-direction:column;justify-content:space-between;}' +
+			'.s3-card-hd{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px;margin-bottom:5px;}' +
+			'.s3-btn{display:inline-flex;align-items:center;justify-content:center;height:25px;padding:0 8px;border-radius:7px;font-size:10.5px;font-weight:600;line-height:1;text-decoration:none;cursor:pointer;background:rgba(148,163,184,0.12);color:inherit;border:1px solid rgba(148,163,184,0.22);box-sizing:border-box;margin:0;white-space:nowrap;}' +
+			'.s3-btn-accent{background:rgba(99,102,241,0.22);color:#a5b4fc;border-color:rgba(99,102,241,0.45);}' +
+			'.s3-btn-stop{background:rgba(239,68,68,0.16);color:#fca5a5;border-color:rgba(239,68,68,0.45);}' +
+			'.s3-btn-start{background:rgba(16,185,129,0.16);color:#6ee7b7;border-color:rgba(16,185,129,0.45);}' +
+			'.s3-leds{display:flex;justify-content:center;gap:5px;flex-wrap:wrap;margin-top:8px;max-width:100%;}'
+		);
+
+		var body = E('div', { 'class': 's3-wrap' }, [css].concat(buildHubContent(st)));
+
+		poll.add(function() {
+			return L.resolveDefault(callS3Hub(), {}).then(function(nextSt) {
+				if (!nextSt || !nextSt.ports) return;
+				var nodes = buildHubContent(nextSt);
+				while (body.children.length > 1) body.removeChild(body.lastChild);
+				nodes.forEach(function(n) { body.appendChild(n); });
+			});
+		}, 5);
+
+		return body;
+	}
+});
+
+EOF_HUB
+
+cat << 'EOF_NP' > /www/luci-static/resources/view/status/netports.js
+'use strict';
+'require view';
+'require rpc';
+'require ui';
+
+var callGetPorts = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'getPorts',
+	expect: {}
+});
+
+var callNetDiag = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'netDiag',
+	expect: {}
+});
+
+function fmtBytes(b) {
+	var n = Number(b) || 0;
+	if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GiB';
+	if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MiB';
+	if (n >= 1024) return (n / 1024).toFixed(1) + ' KiB';
+	return n + ' B';
+}
+
+function portExplain(port, proc) {
+	var map = {
+		'22': 'Dropbear SSH server (remote CLI & SCP file transfer)',
+		'53': 'dnsmasq-full DNS resolver & PassWall2/AdBlock DNS filtering',
+		'67': 'dnsmasq IPv4 DHCP server (assigns 192.168.1.x to LAN/Wi-Fi)',
+		'80': 'uHTTPd web server hosting Argon LuCI UI (http://192.168.1.1)',
+		'137': 'Samba4 NetBIOS Name Service (advertises SercommS3 on LAN)',
+		'138': 'Samba4 NetBIOS Datagram Service (LAN workgroup browse)',
+		'139': 'Samba4 legacy SMB over NetBIOS',
+		'445': 'Samba4 SMB3 NAS file sharing (\\\\192.168.1.1\\USB & Tailscale)',
+		'547': 'odhcpd DHCPv6 / IPv6 router advertisement server',
+		'1070': 'PassWall2 / Xray local SOCKS5 proxy port',
+		'1900': 'MiniDLNA SSDP UPnP discovery (Smart TV / VLC auto-find)',
+		'3702': 'wsdd2 WS-Discovery (makes NAS appear in Windows 10/11 Network)',
+		'5353': 'Avahi mDNS / Bonjour discovery (macOS & iPhone)',
+		'5355': 'wsdd2 LLMNR local host name resolution',
+		'6800': 'Aria2 JSON-RPC download manager API',
+		'7681': 'ttyd Web Browser Terminal (Services -> Terminal)',
+		'8200': 'MiniDLNA HTTP media streaming & status page (:8200)',
+		'16720': 'uSteer 802.11k/v Wi-Fi roaming & band-steering daemon',
+		'41641': 'Tailscale WireGuard peer-to-peer VPN tunnel'
+	};
+	if (map[port]) return map[port];
+	if (proc && proc.indexOf('xray') !== -1) return 'Xray Core proxy / TPROXY listener';
+	if (proc && proc.indexOf('minidlna') !== -1) return 'MiniDLNA ephemeral UPnP/HTTP socket';
+	return 'Active local service socket (' + (proc || 'kernel') + ')';
+}
+
+return view.extend({
+	load: function() {
+		return L.resolveDefault(callGetPorts(), {});
+	},
+
+	render: function(data) {
+		var list = data.listeners || [];
+		var diagOut = E('span', { 'style': 'margin-left:10px;font-size:12px;' }, '');
+
+		var diagBtn = E('button', {
+			'class': 'cbi-button cbi-button-action',
+			'click': function() {
+				diagOut.textContent = _('Testing WAN & DNS...');
+				callNetDiag().then(function(r) {
+					diagOut.textContent = 'Internet (1.1.1.1): ' + (r.internet ? 'OK' : 'Offline') + '  |  DNS (google.com): ' + (r.dns ? 'OK' : 'Failed');
+				});
+			}
+		}, _('Run Live Internet & DNS Check'));
+
+		var tbl = E('table', { 'class': 'table' }, [
+			E('tr', { 'class': 'tr table-titles' }, [
+				E('th', { 'class': 'th' }, _('Port')),
+				E('th', { 'class': 'th' }, _('Proto')),
+				E('th', { 'class': 'th' }, _('Bind IP')),
+				E('th', { 'class': 'th' }, _('Process')),
+				E('th', { 'class': 'th' }, _('What It Does'))
+			])
+		]);
+
+		list.forEach(function(item) {
+			tbl.appendChild(E('tr', { 'class': 'tr' }, [
+				E('td', { 'class': 'td' }, E('strong', {}, item.port)),
+				E('td', { 'class': 'td' }, item.proto.toUpperCase()),
+				E('td', { 'class': 'td' }, E('code', {}, item.addr)),
+				E('td', { 'class': 'td' }, item.proc || '-'),
+				E('td', { 'class': 'td' }, portExplain(item.port, item.proc))
+			]));
+		});
+
+		var card = 'padding:12px 14px;border-radius:10px;border:1px solid rgba(148,163,184,0.22);background:rgba(148,163,184,0.05);';
+
+		return E('div', { 'class': 'cbi-map' }, [
+			E('h2', {}, _('Network Analysis & Port Inspector')),
+			E('div', { 'class': 'cbi-map-descr' }, _('Live summary of interfaces, traffic counters, Wi-Fi clients, and every open TCP/UDP port on your Sercomm S3.')),
+			E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin:12px 0;' }, [
+				E('div', { 'style': card }, [
+					E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('LAN & Gateway')),
+					E('strong', {}, data.lan_ip || '192.168.1.1'),
+					E('div', { 'style': 'font-size:11.5px;opacity:.75;margin-top:3px;' }, 'WAN IP: ' + (data.wan_ip || 'Disconnected') + ' | GW: ' + (data.gateway || 'None'))
+				]),
+				E('div', { 'style': card }, [
+					E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Traffic Counters')),
+					E('strong', {}, 'WAN RX: ' + fmtBytes(data.wan_rx) + ' / TX: ' + fmtBytes(data.wan_tx)),
+					E('div', { 'style': 'font-size:11.5px;opacity:.75;margin-top:3px;' }, 'LAN RX: ' + fmtBytes(data.lan_rx) + ' / TX: ' + fmtBytes(data.lan_tx))
+				]),
+				E('div', { 'style': card }, [
+					E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Active Connections & Wi-Fi')),
+					E('strong', {}, (data.conntrack || 0) + ' NAT Sessions'),
+					E('div', { 'style': 'font-size:11.5px;opacity:.75;margin-top:3px;' }, '2.4G Clients: ' + (data.wifi2g_clients || 0) + ' | 5G Clients: ' + (data.wifi5g_clients || 0))
+				]),
+				E('div', { 'style': card }, [
+					E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Tailscale VPN IP')),
+					E('strong', {}, data.ts_ip || 'Not connected'),
+					E('div', { 'style': 'font-size:11.5px;opacity:.75;margin-top:3px;' }, list.length + ' Listening Sockets')
+				])
+			]),
+			E('div', { 'style': 'margin:10px 0 14px;' }, [ diagBtn, diagOut ]),
+			E('div', { 'class': 'cbi-section' }, [
+				E('h3', {}, _('All Listening TCP & UDP Ports')),
+				tbl
+			])
+		]);
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});
+
+EOF_NP
+
+cat << 'EOF_AP' > /www/luci-static/resources/view/network/apmode.js
+'use strict';
+'require view';
+'require rpc';
+'require ui';
+
+var callS3Hub = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'getStatus',
+	expect: {}
+});
+
+var callStartScan = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'startScan',
+	params: [ 'band' ],
+	expect: {}
+});
+
+var callGetScan = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'getScan',
+	expect: {}
+});
+
+var callConnectRep = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'connectRepeater',
+	params: [ 'device', 'ssid', 'channel', 'encryption', 'key' ],
+	expect: {}
+});
+
+var callDisconnectRep = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'disconnectRepeater',
+	expect: {}
+});
+
+return view.extend({
+	load: function() {
+		return L.resolveDefault(callS3Hub(), {});
+	},
+
+	render: function(st) {
+		var ports = st.ports || {};
+		var up = st.uplink || {};
+		var wanUp = !!(ports.wan && ports.wan.up);
+
+		var listBox = E('div', { 'style': 'margin-top:12px;' },
+			E('em', { 'style': 'opacity:0.75;' }, _('Tip: Scan 5 GHz first if your PC/phone is connected on 2.4 GHz (ETI1571D0) so your Wi-Fi stays connected while scanning.'))
+		);
+
+		function openConnectModal(net) {
+			var keyIn = E('input', { 'type': 'password', 'class': 'cbi-input-text', 'placeholder': _('Enter Wi-Fi password'), 'style': 'width:100%;margin-top:6px;' });
+			var body = [
+				E('div', { 'style': 'margin-bottom:8px;' }, [
+					E('strong', {}, net.ssid),
+					E('div', { 'style': 'font-size:12px;opacity:0.8;' }, net.band + ' • Ch ' + net.channel + ' • ' + net.signal + ' dBm • ' + net.encryption)
+				])
+			];
+			if (net.encryption !== 'none') {
+				body.push(E('label', {}, _('Wi-Fi Password:')));
+				body.push(keyIn);
+			}
+			body.push(E('div', { 'class': 'right', 'style': 'margin-top:14px;display:flex;gap:8px;justify-content:flex-end;' }, [
+				E('button', { 'class': 'cbi-button', 'click': ui.hideModal }, _('Cancel')),
+				E('button', {
+					'class': 'cbi-button cbi-button-apply',
+					'click': function() {
+						ui.hideModal();
+						ui.showModal(_('Connecting...'), [ E('p', { 'class': 'spinning' }, _('Connecting to ') + net.ssid + _(' and keeping ETI1571D0 AP active...')) ]);
+						callConnectRep(net.radio, net.ssid, net.channel || 'auto', net.encryption, keyIn.value || '').then(function(res) {
+							ui.hideModal();
+							if (res && res.ok) {
+								ui.addNotification(null, E('p', _('Connecting repeater to ') + net.ssid + _('. Refreshing status...')), 'info');
+								setTimeout(function() { window.location.reload(); }, 5000);
+							} else {
+								ui.addNotification(null, E('p', (res && res.error) || _('Connection failed')), 'error');
+							}
+						}).catch(function(err) {
+							ui.hideModal();
+							ui.addNotification(null, E('p', _('Request sent; router is applying Wi-Fi settings. Refresh in a few seconds.')), 'info');
+						});
+					}
+				}, _('Connect & Extend'))
+			]));
+			ui.showModal(_('Connect to Wi-Fi Network'), body);
+		}
+
+		function renderNetworks(nets) {
+			nets.sort(function(a, b) { return b.signal - a.signal; });
+			listBox.innerHTML = '';
+			if (!nets.length) {
+				listBox.appendChild(E('p', {}, _('No Wi-Fi networks found. Try scanning again.')));
+				return;
+			}
+			var tbl = E('table', { 'class': 'table', 'style': 'min-width:480px;' }, [
+				E('tr', { 'class': 'tr table-titles' }, [
+					E('th', { 'class': 'th' }, _('Wi-Fi Name (SSID)')),
+					E('th', { 'class': 'th' }, _('Band / Ch')),
+					E('th', { 'class': 'th' }, _('Signal')),
+					E('th', { 'class': 'th' }, _('Security')),
+					E('th', { 'class': 'th right' }, _('Action'))
+				])
+			]);
+			nets.forEach(function(n) {
+				tbl.appendChild(E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td' }, E('strong', {}, n.ssid)),
+					E('td', { 'class': 'td' }, n.band + ' (Ch ' + n.channel + ')'),
+					E('td', { 'class': 'td' }, n.signal + ' dBm'),
+					E('td', { 'class': 'td' }, n.encryption),
+					E('td', { 'class': 'td right' }, E('button', {
+						'class': 'cbi-button cbi-button-apply',
+						'click': function() { openConnectModal(n); }
+					}, _('Connect')))
+				]));
+			});
+			listBox.appendChild(E('div', { 'style': 'overflow-x:auto;max-width:100%;' }, tbl));
+		}
+
+		function pollScanResult(attempt) {
+			if (attempt > 14) {
+				listBox.innerHTML = '';
+				listBox.appendChild(E('p', { 'style': 'color:#f59e0b;' }, _('Scan timed out. Please try scanning again.')));
+				return;
+			}
+			L.resolveDefault(callGetScan(), null).then(function(res) {
+				if (res && res.done === 1) {
+					renderNetworks(res.networks || []);
+				} else {
+					setTimeout(function() { pollScanResult(attempt + 1); }, 1000);
+				}
+			}).catch(function() {
+				setTimeout(function() { pollScanResult(attempt + 1); }, 1200);
+			});
+		}
+
+		function doScan(band) {
+			listBox.innerHTML = '';
+			listBox.appendChild(E('p', { 'class': 'spinning' }, _('Scanning Wi-Fi (' + band.toUpperCase() + ')... please wait 3-5 seconds')));
+			callStartScan(band).then(function() {
+				setTimeout(function() { pollScanResult(1); }, 1800);
+			}).catch(function(err) {
+				listBox.innerHTML = '';
+				listBox.appendChild(E('p', { 'style': 'color:#ef4444;' }, _('Could not start Wi-Fi scan: ') + (err && err.message ? err.message : 'RPC error')));
+			});
+		}
+
+		return E('div', { 'class': 'cbi-map' }, [
+			E('h2', {}, _('AP & Wireless Repeater Mode')),
+			E('div', { 'class': 'cbi-map-descr' }, _('Plug an Ethernet cable into the WAN port for automatic Wired AP + PassWall2 mode, OR scan and connect to a nearby Wi-Fi below to use Sercomm S3 as a Wireless Extender + PassWall2.')),
+			E('div', { 'class': 'cbi-section', 'style': 'padding:14px;border-radius:10px;' }, [
+				E('h3', {}, _('Current Connection Mode')),
+				E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;' }, [
+					E('div', { 'style': 'padding:10px;border-radius:8px;border:1px solid rgba(59,130,246,0.35);background:rgba(59,130,246,0.06);' }, [
+						E('strong', {}, _('1. Wired WAN Port')),
+						E('div', { 'style': 'font-size:12px;margin-top:4px;' }, wanUp ? (_('Cable Connected') + (up.wan_ip ? (' • IP: ' + up.wan_ip) : ' • Getting DHCP...')) : _('No cable plugged into WAN port'))
+					]),
+					E('div', { 'style': 'padding:10px;border-radius:8px;border:1px solid rgba(16,185,129,0.35);background:rgba(16,185,129,0.06);' }, [
+						E('strong', {}, _('2. Wireless Extender (WWAN)')),
+						E('div', { 'style': 'font-size:12px;margin-top:4px;' }, up.wwan_ssid ? (_('Target: ') + up.wwan_ssid + (up.wwan_ip ? (' • IP: ' + up.wwan_ip) : ' • Connecting...')) : _('Not connected to an upstream Wi-Fi'))
+					])
+				])
+			]),
+			E('div', { 'class': 'cbi-section', 'style': 'padding:14px;border-radius:10px;' }, [
+				E('h3', {}, _('Scan & Connect Upstream Wi-Fi (Extender Mode)')),
+				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
+					E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { doScan('5g'); } }, _('Scan 5 GHz Wi-Fi')),
+					E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { doScan('2g'); } }, _('Scan 2.4 GHz Wi-Fi')),
+					E('button', { 'class': 'cbi-button', 'click': function() { doScan('all'); } }, _('Scan Both Bands')),
+					E('button', {
+						'class': 'cbi-button cbi-button-remove',
+						'click': function() {
+							callDisconnectRep().then(function() {
+								ui.addNotification(null, E('p', _('Wi-Fi Repeater disconnected.')), 'info');
+								setTimeout(function() { window.location.reload(); }, 1500);
+							});
+						}
+					}, _('Disconnect Repeater'))
+				]),
+				listBox
+			])
+		]);
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});
+
+EOF_AP
+
+cat << 'EOF_PW' > /www/luci-static/resources/view/status/passwall.js
+'use strict';
+'require view';
+'require rpc';
+'require ui';
+
+var callS3Hub = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'getStatus',
+	expect: {}
+});
+
+var callControlPW = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'controlPasswall',
+	params: [ 'action' ],
+	expect: {}
+});
+
+function pill(txt, ok) {
+	return E('span', {
+		'style': 'padding:3px 10px;border-radius:999px;font-size:11.5px;font-weight:700;background:' +
+			(ok ? 'rgba(16,185,129,0.16);color:#059669;' : 'rgba(239,68,68,0.16);color:#dc2626;')
+	}, txt);
+}
+
+return view.extend({
+	load: function() {
+		return L.resolveDefault(callS3Hub(), {});
+	},
+
+	render: function(st) {
+		var svcs = st.services || {};
+		var pw2 = svcs.passwall2 || {};
+		var xr = svcs.xray || {};
+
+		var stopBtn = E('button', {
+			'class': 'cbi-button cbi-button-remove',
+			'style': 'margin-right:8px;',
+			'click': function() {
+				callControlPW('stop').then(function() {
+					ui.addNotification(null, E('p', _('PassWall2 and Xray Core have been stopped.')), 'info');
+					setTimeout(function() { window.location.reload(); }, 800);
+				});
+			}
+		}, _('Stop PassWall2 & Xray Core'));
+
+		var startBtn = E('button', {
+			'class': 'cbi-button cbi-button-apply',
+			'style': 'margin-right:8px;',
+			'click': function() {
+				callControlPW('start').then(function() {
+					ui.addNotification(null, E('p', _('PassWall2 starting...')), 'info');
+					setTimeout(function() { window.location.reload(); }, 1500);
+				});
+			}
+		}, _('Start PassWall2'));
+
+		return E('div', { 'class': 'cbi-map' }, [
+			E('h2', {}, _('PassWall2 & Xray Control')),
+			E('div', { 'class': 'cbi-map-descr' }, _('Start or force-stop PassWall2 + Xray Core, and view live status and logs.')),
+			E('div', { 'style': 'margin:12px 0;' }, [
+				startBtn,
+				stopBtn,
+				E('a', { 'class': 'cbi-button cbi-button-action', 'href': L.url('admin/services/passwall2') }, _('Open PassWall2 Settings'))
+			]),
+			E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;margin:14px 0;' }, [
+				E('div', { 'class': 'cbi-section', 'style': 'padding:14px;border-radius:10px;margin:0;' }, [
+					E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;' }, [
+						E('strong', { 'style': 'font-size:14px;' }, 'PassWall2'),
+						pill(pw2.enabled ? _('Running') : _('Stopped'), !!pw2.enabled)
+					]),
+					E('div', { 'style': 'font-size:12px;' }, [
+						E('div', {}, _('Active Node: ') + (pw2.node || 'None')),
+						E('div', {}, _('GeoIP / Geosite / Geoview: Ready'))
+					])
+				]),
+				E('div', { 'class': 'cbi-section', 'style': 'padding:14px;border-radius:10px;margin:0;' }, [
+					E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;' }, [
+						E('strong', { 'style': 'font-size:14px;' }, 'Xray Core & Kernel'),
+						pill(xr.running ? _('Xray Running') : _('Stopped'), !!xr.running)
+					]),
+					E('div', { 'style': 'font-size:12px;' }, [
+						E('div', {}, 'Xray Version: ' + (xr.version || '26.11.9')),
+						E('div', {}, 'kmod-nft-tproxy: ' + (svcs.nft_tproxy ? 'Loaded' : 'On-Demand') + ' | kmod-nft-socket: ' + (svcs.nft_socket ? 'Loaded' : 'On-Demand'))
+					])
+				])
+			]),
+			E('div', { 'class': 'cbi-section' }, [
+				E('h3', {}, _('PassWall2 Recent Log')),
+				E('pre', { 'style': 'max-height:220px;overflow:auto;padding:10px;border-radius:8px;background:rgba(15,23,42,0.06);font-size:11.5px;' }, svcs.pw2_log || '')
+			])
+		]);
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});
+
+EOF_PW
+
+cat << 'EOF_NAS' > /www/luci-static/resources/view/services/naspassword.js
+'use strict';
+'require view';
+'require rpc';
+'require ui';
+
+var callGetUsers = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'getSambaUsers',
+	expect: {}
+});
+
+var callSetUser = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'setSambaUser',
+	params: [ 'username', 'password', 'require_auth' ],
+	expect: {}
+});
+
+var callDelUser = rpc.declare({
+	object: 'luci.s3hub',
+	method: 'delSambaUser',
+	params: [ 'username' ],
+	expect: {}
+});
+
+return view.extend({
+	load: function() {
+		return L.resolveDefault(callGetUsers(), {});
+	},
+
+	render: function(info) {
+		var users = info.users || [];
+		var guestOk = (info.guest_ok || 'yes') === 'yes';
+
+		var userInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': 'e.g. user', 'value': 'user' });
+		var passInput = E('input', { 'type': 'password', 'class': 'cbi-input-text', 'placeholder': 'Enter strong NAS password' });
+		var authCheck = E('input', { 'type': 'checkbox', 'checked': true });
+		var msgBox = E('div', { 'style': 'margin-top:10px;' });
+
+		var saveBtn = E('button', {
+			'class': 'cbi-button cbi-button-apply',
+			'click': function() {
+				var u = userInput.value.trim();
+				var p = passInput.value;
+				var req = authCheck.checked ? 1 : 0;
+				if (!u || !p) {
+					ui.addNotification(null, E('p', _('Please enter both username and password.')), 'warning');
+					return;
+				}
+				callSetUser(u, p, req).then(function(res) {
+					if (res && res.ok) {
+						ui.addNotification(null, E('p', _('NAS password saved for ') + u + _(' and Samba restarted.')), 'info');
+						window.location.reload();
+					} else {
+						ui.addNotification(null, E('p', (res && res.error) || _('Failed to set NAS password.')), 'error');
+					}
+				});
+			}
+		}, _('Save NAS User & Password'));
+
+		var userRows = users.length ? users.map(function(u) {
+			return E('tr', { 'class': 'tr' }, [
+				E('td', { 'class': 'td' }, E('strong', {}, u)),
+				E('td', { 'class': 'td' }, _('Configured in Samba')),
+				E('td', { 'class': 'td right' }, [
+					E('button', {
+						'class': 'cbi-button cbi-button-remove',
+						'click': function() {
+							callDelUser(u).then(function() { window.location.reload(); });
+						}
+					}, _('Remove'))
+				])
+			]);
+		}) : [ E('tr', { 'class': 'tr' }, [ E('td', { 'class': 'td', 'colspan': 3 }, _('No NAS password users yet (Guest access is currently open).')) ]) ];
+
+		return E('div', { 'class': 'cbi-map' }, [
+			E('h2', {}, _('Samba NAS Password Manager')),
+			E('div', { 'class': 'cbi-map-descr' }, _('Create a username & password for \\\\192.168.1.1\\USB and remote Tailscale SMB access (default initial login: user / user). Note: local home DLNA (Sercomm S3 Media) has no login by DLNA standard.')),
+			E('div', { 'class': 'cbi-section', 'style': 'padding:16px;border-radius:10px;' }, [
+				E('h3', {}, _('Add or Update NAS User')),
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('NAS Username')),
+					E('div', { 'class': 'cbi-value-field' }, userInput)
+				]),
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('NAS Password')),
+					E('div', { 'class': 'cbi-value-field' }, passInput)
+				]),
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('Require Password (Disable Guest)')),
+					E('div', { 'class': 'cbi-value-field' }, [ authCheck, ' ', _('Recommended for Windows 11 & Tailscale security') ])
+				]),
+				E('div', { 'style': 'margin-top:12px;' }, saveBtn),
+				msgBox
+			]),
+			E('div', { 'class': 'cbi-section', 'style': 'padding:16px;border-radius:10px;' }, [
+				E('h3', {}, _('Current NAS Users') + ' (' + (guestOk ? _('Guest Open') : _('Password Required')) + ')'),
+				E('table', { 'class': 'table' }, [
+					E('tr', { 'class': 'tr table-titles' }, [
+						E('th', { 'class': 'th' }, _('Username')),
+						E('th', { 'class': 'th' }, _('Status')),
+						E('th', { 'class': 'th right' }, _('Action'))
+					])
+				].concat(userRows))
+			])
+		]);
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});
+
+EOF_NAS
+
+cat << 'EOF_HP' > /etc/hotplug.d/iface/95-s3-wan-ap
+#!/bin/sh
+[ "$INTERFACE" = "wan" ] || exit 0
+
+if [ "$ACTION" = "ifup" ]; then
+	if [ "$(uci -q get travelmate.global.trm_enabled)" = "1" ] && pgrep -f travelmate-service >/dev/null 2>&1; then
+		logger -t s3-apmode "Wired WAN up ($DEVICE); pausing Travelmate background scan."
+		/etc/init.d/travelmate stop >/dev/null 2>&1 &
+	fi
+elif [ "$ACTION" = "ifdown" ]; then
+	if [ "$(uci -q get travelmate.global.trm_enabled)" = "1" ] && [ -n "$(uci -q get wireless.trm_sta.ssid)" ]; then
+		logger -t s3-apmode "Wired WAN down; resuming Travelmate Wi-Fi repeater."
+		/etc/init.d/travelmate start >/dev/null 2>&1 &
+	fi
+fi
+exit 0
+
+EOF_HP
+chmod 755 /etc/hotplug.d/iface/95-s3-wan-ap
+
+grep -qxF '/www/luci-static/s3' /etc/sysupgrade.conf || cat << 'EOF_KEEP' >> /etc/sysupgrade.conf
+/usr/libexec/rpcd/luci.s3hub
+/usr/share/rpcd/acl.d/luci-app-s3hub.json
+/usr/share/luci/menu.d/luci-app-s3hub.json
+/www/luci-static/resources/view/status/include/05_s3_hub.js
+/www/luci-static/resources/view/status/netports.js
+/www/luci-static/resources/view/network/apmode.js
+/www/luci-static/resources/view/status/passwall.js
+/www/luci-static/resources/view/services/naspassword.js
+/www/luci-static/s3
+/etc/hotplug.d/iface/95-s3-wan-ap
+/etc/hotplug.d/block/20-s3-usb
+/etc/hotplug.d/net/20-s3-usbnet
+/usr/sbin/s3-usb-sync
+/usr/sbin/s3-cpu-boost
+/etc/sysctl.d/99-s3-boost.conf
+EOF_KEEP
+
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/*
+/usr/sbin/s3-cpu-boost
+/usr/sbin/s3-usb-sync
+/etc/init.d/rpcd restart
+/etc/init.d/uhttpd restart
+wifi reload
+echo "DONE! Open http://192.168.1.1 (root / blank initially). NAS share: \\\\192.168.1.1\\USB (user / user)"

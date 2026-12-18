@@ -1,0 +1,9 @@
+# Personal router backups, secrets, temporary builds
+*.bak
+*.tmp
+*.log
+configurationBackup*
+*smbpasswd*
+*tailscaled.state*
+.DS_Store
+Thumbs.db
